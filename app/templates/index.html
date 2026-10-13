@@ -1,0 +1,440 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>AI Support & Ingestion Platform</title>
+    <!-- Tailwind CSS CDN -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
+    <link rel="stylesheet" href="/static/css/style.css">
+</head>
+<body class="bg-slate-900 text-slate-100 min-h-screen flex flex-col font-sans antialiased">
+    <!-- Navbar -->
+    <header class="bg-slate-800/90 border-b border-slate-700/80 sticky top-0 z-50 backdrop-blur">
+        <div class="max-w-7xl mx-auto px-4 sm:px-6 py-3 flex items-center justify-between">
+            <div class="flex items-center space-x-3">
+                <div class="w-10 h-10 rounded-xl bg-gradient-to-tr from-blue-600 to-indigo-500 flex items-center justify-center shadow-lg shadow-blue-500/30">
+                    <i class="fa-solid fa-diagram-project text-white text-lg"></i>
+                </div>
+                <div>
+                    <h1 class="font-bold text-lg leading-tight bg-gradient-to-r from-white to-slate-300 bg-clip-text text-transparent">Workflow AI Orchestrator</h1>
+                    <p class="text-xs text-slate-400">Enquiry Classification, RAG & Vector Ingestion</p>
+                </div>
+            </div>
+            <!-- Navigation Tabs & Actions -->
+            <div class="flex items-center space-x-2">
+                <button onclick="switchTab('chat')" id="tab-btn-chat" class="px-3.5 py-1.5 rounded-lg text-sm font-medium bg-blue-600 text-white shadow-sm transition">
+                    <i class="fa-solid fa-comments mr-1.5"></i>Live Chat & Pipeline
+                </button>
+                <button onclick="switchTab('enquiries')" id="tab-btn-enquiries" class="px-3.5 py-1.5 rounded-lg text-sm font-medium text-slate-300 hover:bg-slate-700/60 transition">
+                    <i class="fa-solid fa-table mr-1.5"></i>Stored Enquiries
+                </button>
+                <button onclick="switchTab('knowledge')" id="tab-btn-knowledge" class="px-3.5 py-1.5 rounded-lg text-sm font-medium text-slate-300 hover:bg-slate-700/60 transition">
+                    <i class="fa-solid fa-book-bookmark mr-1.5"></i>KB Ingestion
+                </button>
+                <button onclick="openSettingsModal()" class="px-3.5 py-1.5 rounded-lg text-sm font-medium bg-slate-700 hover:bg-slate-600 text-slate-200 transition border border-slate-600 flex items-center gap-1.5">
+                    <i class="fa-solid fa-sliders text-amber-400"></i>Connections
+                </button>
+            </div>
+        </div>
+    </header>
+
+    <!-- Main Content Area -->
+    <main class="flex-1 max-w-7xl w-full mx-auto p-4 sm:p-6 space-y-6">
+
+        <!-- TAB 1: Chat & Pipeline Monitor -->
+        <div id="view-chat" class="space-y-6">
+            <!-- Top Section: Architecture Pipeline Visualizer -->
+            <div class="bg-slate-800/80 rounded-2xl border border-slate-700/70 p-5 shadow-xl">
+                <div class="flex items-center justify-between mb-4">
+                    <div class="flex items-center space-x-2">
+                        <span class="w-2.5 h-2.5 rounded-full bg-emerald-500 animate-pulse"></span>
+                        <h2 class="font-semibold text-slate-200 text-sm uppercase tracking-wider">Interactive Workflow Pipeline Execution Tracker</h2>
+                    </div>
+                    <span id="pipeline-status-text" class="text-xs text-slate-400 font-mono">Ready to process enquiries</span>
+                </div>
+
+                <!-- Visual Node Graph matching diagram -->
+                <div class="overflow-x-auto pb-2">
+                    <div class="min-w-[960px] flex items-center justify-between gap-2 text-xs py-3 px-2 bg-slate-900/60 rounded-xl border border-slate-800">
+                        <!-- Node 1: Chat Trigger -->
+                        <div id="node-trigger_chat" class="workflow-node group">
+                            <div class="node-icon bg-blue-500/20 text-blue-400 border border-blue-500/30">
+                                <i class="fa-regular fa-comment-dots"></i>
+                            </div>
+                            <span class="node-title">Chat Received</span>
+                            <span class="node-badge" id="badge-trigger_chat">Ready</span>
+                        </div>
+
+                        <div class="node-arrow"><i class="fa-solid fa-chevron-right"></i></div>
+
+                        <!-- Node 2: Classify Enquiry -->
+                        <div id="node-classify_enquiry" class="workflow-node group">
+                            <div class="node-icon bg-purple-500/20 text-purple-400 border border-purple-500/30">
+                                <i class="fa-solid fa-filter"></i>
+                            </div>
+                            <span class="node-title">Classify Enquiry</span>
+                            <span class="node-badge" id="badge-classify_enquiry">Model</span>
+                        </div>
+
+                        <div class="node-arrow"><i class="fa-solid fa-chevron-right"></i></div>
+
+                        <!-- Node 3: Edit Fields -->
+                        <div id="node-edit_fields" class="workflow-node group">
+                            <div class="node-icon bg-amber-500/20 text-amber-400 border border-amber-500/30">
+                                <i class="fa-solid fa-pen-to-square"></i>
+                            </div>
+                            <span class="node-title">Edit Fields</span>
+                            <span class="node-badge" id="badge-edit_fields">Transform</span>
+                        </div>
+
+                        <div class="node-arrow"><i class="fa-solid fa-chevron-right"></i></div>
+
+                        <!-- Node 4: Store Enquiry -->
+                        <div id="node-store_enquiry" class="workflow-node group">
+                            <div class="node-icon bg-emerald-500/20 text-emerald-400 border border-emerald-500/30">
+                                <i class="fa-solid fa-table-cells"></i>
+                            </div>
+                            <span class="node-title">Store Enquiry</span>
+                            <span class="node-badge" id="badge-store_enquiry">Sheets</span>
+                        </div>
+
+                        <div class="node-arrow"><i class="fa-solid fa-chevron-right"></i></div>
+
+                        <!-- Node 5: Email Notification -->
+                        <div id="node-email_notification" class="workflow-node group">
+                            <div class="node-icon bg-red-500/20 text-red-400 border border-red-500/30">
+                                <i class="fa-solid fa-envelope"></i>
+                            </div>
+                            <span class="node-title">Email Notification</span>
+                            <span class="node-badge" id="badge-email_notification">General</span>
+                        </div>
+
+                        <div class="node-arrow"><i class="fa-solid fa-chevron-right"></i></div>
+
+                        <!-- Node 6: Route by Category -->
+                        <div id="node-route_by_category" class="workflow-node group">
+                            <div class="node-icon bg-indigo-500/20 text-indigo-400 border border-indigo-500/30">
+                                <i class="fa-solid fa-code-branch"></i>
+                            </div>
+                            <span class="node-title">Route by Category</span>
+                            <span class="node-badge" id="badge-route_by_category">Router</span>
+                        </div>
+
+                        <div class="node-arrow"><i class="fa-solid fa-chevron-right"></i></div>
+
+                        <!-- Node 7: Generate Reply -->
+                        <div id="node-generate_reply" class="workflow-node group">
+                            <div class="node-icon bg-cyan-500/20 text-cyan-400 border border-cyan-500/30">
+                                <i class="fa-solid fa-robot"></i>
+                            </div>
+                            <span class="node-title">Generate Reply</span>
+                            <span class="node-badge" id="badge-generate_reply">RAG + Mem</span>
+                        </div>
+
+                        <div class="node-arrow"><i class="fa-solid fa-chevron-right"></i></div>
+
+                        <!-- Node 8: Chat Reply -->
+                        <div id="node-chat_reply" class="workflow-node group">
+                            <div class="node-icon bg-teal-500/20 text-teal-400 border border-teal-500/30">
+                                <i class="fa-solid fa-reply"></i>
+                            </div>
+                            <span class="node-title">Chat Reply</span>
+                            <span class="node-badge" id="badge-chat_reply">Delivered</span>
+                        </div>
+                    </div>
+                </div>
+            </div>
+
+            <!-- Bottom Section: Customer Chat Widget + Real-time Trace Log -->
+            <div class="grid grid-cols-1 lg:grid-cols-12 gap-6">
+                <!-- Chat Interface (7 cols) -->
+                <div class="lg:col-span-7 bg-slate-800/80 rounded-2xl border border-slate-700/70 flex flex-col h-[560px] shadow-xl overflow-hidden">
+                    <div class="p-4 border-b border-slate-700/80 flex items-center justify-between bg-slate-800">
+                        <div class="flex items-center space-x-3">
+                            <div class="w-8 h-8 rounded-lg bg-blue-600/30 text-blue-400 flex items-center justify-center font-bold">
+                                <i class="fa-solid fa-headset"></i>
+                            </div>
+                            <div>
+                                <h3 class="font-semibold text-sm text-slate-100">Live Customer Support Chat</h3>
+                                <p class="text-xs text-slate-400">Autonomous workflow orchestration active</p>
+                            </div>
+                        </div>
+                        <!-- Quick Scenario Presets -->
+                        <div class="flex items-center space-x-1.5">
+                            <span class="text-xs text-slate-400 mr-1 hidden sm:inline">Presets:</span>
+                            <button onclick="setSamplePrompt('sales')" class="px-2 py-1 bg-emerald-500/20 text-emerald-300 hover:bg-emerald-500/30 rounded text-xs transition">Sales</button>
+                            <button onclick="setSamplePrompt('support')" class="px-2 py-1 bg-sky-500/20 text-sky-300 hover:bg-sky-500/30 rounded text-xs transition">Support</button>
+                            <button onclick="setSamplePrompt('complaint')" class="px-2 py-1 bg-rose-500/20 text-rose-300 hover:bg-rose-500/30 rounded text-xs transition">Complaint</button>
+                        </div>
+                    </div>
+
+                    <!-- Messages Scrollable Body -->
+                    <div id="chat-messages" class="flex-1 p-4 overflow-y-auto space-y-4">
+                        <!-- Welcome message -->
+                        <div class="flex items-start space-x-3">
+                            <div class="w-8 h-8 rounded-full bg-indigo-600/30 border border-indigo-500/40 flex items-center justify-center text-indigo-300 text-xs shrink-0">
+                                <i class="fa-solid fa-robot"></i>
+                            </div>
+                            <div class="bg-slate-700/60 border border-slate-600/50 rounded-2xl rounded-tl-none p-3.5 max-w-[85%] text-sm text-slate-200">
+                                Hello! How can we help you today? Ask about enterprise pricing, technical support, or any account questions.
+                            </div>
+                        </div>
+                    </div>
+
+                    <!-- Input Bar -->
+                    <div class="p-4 border-t border-slate-700/80 bg-slate-800/90">
+                        <form id="chat-form" onsubmit="handleChatSubmit(event)" class="space-y-2">
+                            <div class="flex items-center space-x-2">
+                                <input id="chat-input" type="text" placeholder="Type your inquiry here..." required
+                                    class="flex-1 bg-slate-900 border border-slate-700 focus:border-blue-500 rounded-xl px-4 py-2.5 text-sm text-white focus:outline-none focus:ring-1 focus:ring-blue-500 placeholder-slate-500">
+                                <button type="submit" id="chat-send-btn"
+                                    class="bg-blue-600 hover:bg-blue-500 text-white px-5 py-2.5 rounded-xl text-sm font-semibold transition flex items-center space-x-2 shadow-lg shadow-blue-600/30">
+                                    <span>Send</span>
+                                    <i class="fa-solid fa-paper-plane text-xs"></i>
+                                </button>
+                            </div>
+                            <div class="flex items-center justify-between text-xs text-slate-400 px-1">
+                                <div class="flex items-center space-x-3">
+                                    <span>Name: <input id="user-name" type="text" value="Alex Smith" class="bg-transparent border-b border-slate-700 text-slate-300 focus:outline-none w-24"></span>
+                                    <span>Email: <input id="user-email" type="email" value="alex@example.com" class="bg-transparent border-b border-slate-700 text-slate-300 focus:outline-none w-36"></span>
+                                </div>
+                                <span id="typing-indicator" class="hidden text-blue-400 font-mono animate-pulse">Running pipeline...</span>
+                            </div>
+                        </form>
+                    </div>
+                </div>
+
+                <!-- Real-time Step Trace & Metadata (5 cols) -->
+                <div class="lg:col-span-5 bg-slate-800/80 rounded-2xl border border-slate-700/70 flex flex-col h-[560px] shadow-xl overflow-hidden">
+                    <div class="p-4 border-b border-slate-700/80 flex items-center justify-between bg-slate-800">
+                        <div class="flex items-center space-x-2">
+                            <i class="fa-solid fa-terminal text-cyan-400"></i>
+                            <h3 class="font-semibold text-sm text-slate-100">Execution Node Trace</h3>
+                        </div>
+                        <span id="trace-enquiry-id" class="text-xs font-mono text-slate-400">ENQ-PENDING</span>
+                    </div>
+
+                    <div id="trace-container" class="flex-1 p-4 overflow-y-auto space-y-3 font-mono text-xs">
+                        <div class="text-slate-500 italic p-4 text-center">
+                            No execution trace yet. Send a message in the chat to see node-by-node execution logs, category routing, and retrieval citations.
+                        </div>
+                    </div>
+                </div>
+            </div>
+        </div>
+
+        <!-- TAB 2: Stored Enquiries Table -->
+        <div id="view-enquiries" class="hidden space-y-4">
+            <div class="bg-slate-800/80 rounded-2xl border border-slate-700/70 p-6 shadow-xl">
+                <div class="flex items-center justify-between mb-4">
+                    <div>
+                        <h2 class="text-lg font-bold text-slate-100">Stored Enquiries (Google Sheets & Local Store)</h2>
+                        <p class="text-xs text-slate-400">All enquiries processed and logged through the pipeline</p>
+                    </div>
+                    <button onclick="loadEnquiries()" class="px-3 py-1.5 bg-slate-700 hover:bg-slate-600 rounded-lg text-xs font-medium text-slate-200 transition">
+                        <i class="fa-solid fa-arrows-rotate mr-1"></i>Refresh
+                    </button>
+                </div>
+                <div class="overflow-x-auto rounded-xl border border-slate-700/80">
+                    <table class="w-full text-left text-xs">
+                        <thead class="bg-slate-900/80 text-slate-300 border-b border-slate-700">
+                            <tr>
+                                <th class="p-3">ID</th>
+                                <th class="p-3">Customer</th>
+                                <th class="p-3">Category</th>
+                                <th class="p-3">Priority</th>
+                                <th class="p-3">Sentiment</th>
+                                <th class="p-3">Message Preview</th>
+                                <th class="p-3">Timestamp</th>
+                            </tr>
+                        </thead>
+                        <tbody id="enquiries-tbody" class="divide-y divide-slate-700/50 text-slate-200">
+                            <tr>
+                                <td colspan="7" class="p-4 text-center text-slate-500">Loading enquiries...</td>
+                            </tr>
+                        </tbody>
+                    </table>
+                </div>
+            </div>
+        </div>
+
+        <!-- TAB 3: Knowledge Base Ingestion Pipeline -->
+        <div id="view-knowledge" class="hidden space-y-6">
+            <div class="bg-slate-800/80 rounded-2xl border border-slate-700/70 p-6 shadow-xl">
+                <div class="max-w-2xl">
+                    <h2 class="text-lg font-bold text-slate-100 mb-1">Knowledge Base Ingestion Pipeline</h2>
+                    <p class="text-xs text-slate-400 mb-6">Executes the bottom workflow: Download document (Google Drive or Upload) ➔ Chunk into KB Document ➔ Embed & Index into Pinecone Vector Store.</p>
+                </div>
+
+                <div class="grid grid-cols-1 md:grid-cols-2 gap-6">
+                    <!-- Option A: File Upload -->
+                    <div class="bg-slate-900/60 border border-slate-700 rounded-xl p-5 space-y-4">
+                        <div class="flex items-center space-x-2 text-blue-400">
+                            <i class="fa-solid fa-cloud-arrow-up text-lg"></i>
+                            <h3 class="font-semibold text-sm text-slate-200">Direct Document Upload</h3>
+                        </div>
+                        <p class="text-xs text-slate-400">Upload text, markdown, or FAQ files to index directly into Pinecone.</p>
+                        
+                        <input id="kb-file-input" type="file" accept=".txt,.md,.json,.csv" class="block w-full text-xs text-slate-400 file:mr-4 file:py-2 file:px-4 file:rounded-lg file:border-0 file:text-xs file:font-semibold file:bg-blue-600 file:text-white hover:file:bg-blue-500 cursor-pointer">
+                        
+                        <button onclick="uploadKBFile()" id="kb-upload-btn" class="w-full bg-blue-600 hover:bg-blue-500 text-white py-2 rounded-lg text-xs font-semibold transition">
+                            <i class="fa-solid fa-play mr-1.5"></i>Execute Indexing to Pinecone
+                        </button>
+                    </div>
+
+                    <!-- Option B: Google Drive File ID -->
+                    <div class="bg-slate-900/60 border border-slate-700 rounded-xl p-5 space-y-4">
+                        <div class="flex items-center space-x-2 text-emerald-400">
+                            <i class="fa-brands fa-google-drive text-lg"></i>
+                            <h3 class="font-semibold text-sm text-slate-200">Download from Google Drive</h3>
+                        </div>
+                        <p class="text-xs text-slate-400">Download a document from your Google Drive using its File ID and chunk/index into Pinecone.</p>
+                        
+                        <input id="kb-gdrive-input" type="text" placeholder="Enter Google Drive File ID" class="w-full bg-slate-800 border border-slate-700 rounded-lg px-3 py-2 text-xs text-slate-200 focus:outline-none focus:border-emerald-500">
+                        
+                        <button onclick="ingestGDriveFile()" id="kb-gdrive-btn" class="w-full bg-emerald-600 hover:bg-emerald-500 text-white py-2 rounded-lg text-xs font-semibold transition">
+                            <i class="fa-solid fa-cloud-arrow-down mr-1.5"></i>Download & Index to Pinecone
+                        </button>
+                    </div>
+                </div>
+
+                <!-- Ingestion Result Box -->
+                <div id="ingestion-result-box" class="hidden mt-6 p-4 rounded-xl bg-slate-900 border border-slate-700 text-xs space-y-2">
+                    <div class="font-semibold text-emerald-400 flex items-center space-x-2">
+                        <i class="fa-solid fa-circle-check"></i>
+                        <span>Ingestion Pipeline Complete</span>
+                    </div>
+                    <p id="ingestion-result-details" class="text-slate-300 font-mono"></p>
+                </div>
+            </div>
+        </div>
+
+    </main>
+
+    <!-- Connections & Settings Modal -->
+    <div id="settings-modal" class="fixed inset-0 bg-slate-950/80 backdrop-blur-sm z-50 flex items-center justify-center p-4 hidden">
+        <div class="bg-slate-800 border border-slate-700 rounded-2xl max-w-2xl w-full p-6 shadow-2xl space-y-5 max-h-[90vh] overflow-y-auto">
+            <div class="flex items-center justify-between border-b border-slate-700 pb-3">
+                <div class="flex items-center space-x-2.5">
+                    <div class="w-7 h-7 rounded-lg bg-amber-500/20 text-amber-400 flex items-center justify-center text-sm">
+                        <i class="fa-solid fa-sliders"></i>
+                    </div>
+                    <h3 class="font-bold text-slate-100 text-base">Service Connections & Credentials</h3>
+                </div>
+                <button onclick="closeSettingsModal()" class="text-slate-400 hover:text-white text-lg"><i class="fa-solid fa-xmark"></i></button>
+            </div>
+
+            <div class="space-y-5 text-xs">
+                <!-- 1. LLM & Embeddings -->
+                <div class="bg-slate-900/70 p-4 rounded-xl border border-slate-700/80 space-y-3">
+                    <div class="flex items-center justify-between">
+                        <h4 class="font-semibold text-slate-200 text-sm flex items-center gap-2">
+                            <i class="fa-solid fa-brain text-purple-400"></i>1. LLM & Embeddings Provider
+                        </h4>
+                        <button onclick="testConnection('llm')" class="px-2.5 py-1 bg-slate-800 hover:bg-slate-700 border border-slate-600 rounded text-slate-300 text-xs">Test LLM</button>
+                    </div>
+                    <div class="grid grid-cols-2 gap-3">
+                        <div>
+                            <label class="block text-slate-400 mb-1">Provider</label>
+                            <select id="cfg-llm-provider" class="w-full bg-slate-800 border border-slate-700 rounded px-2.5 py-1.5 text-slate-200">
+                                <option value="openai">OpenAI (gpt-4o-mini)</option>
+                                <option value="gemini">Google Gemini (gemini-1.5-flash)</option>
+                            </select>
+                        </div>
+                        <div>
+                            <label class="block text-slate-400 mb-1">OpenAI API Key</label>
+                            <input id="cfg-openai-key" type="password" placeholder="sk-..." class="w-full bg-slate-800 border border-slate-700 rounded px-2.5 py-1.5 text-slate-200">
+                        </div>
+                        <div class="col-span-2">
+                            <label class="block text-slate-400 mb-1">Gemini API Key</label>
+                            <input id="cfg-gemini-key" type="password" placeholder="AIzaSy..." class="w-full bg-slate-800 border border-slate-700 rounded px-2.5 py-1.5 text-slate-200">
+                        </div>
+                    </div>
+                </div>
+
+                <!-- 2. Pinecone Vector DB -->
+                <div class="bg-slate-900/70 p-4 rounded-xl border border-slate-700/80 space-y-3">
+                    <div class="flex items-center justify-between">
+                        <h4 class="font-semibold text-slate-200 text-sm flex items-center gap-2">
+                            <i class="fa-solid fa-database text-cyan-400"></i>2. Pinecone Vector Database
+                        </h4>
+                        <button onclick="testConnection('pinecone')" class="px-2.5 py-1 bg-slate-800 hover:bg-slate-700 border border-slate-600 rounded text-slate-300 text-xs">Test Pinecone</button>
+                    </div>
+                    <div class="grid grid-cols-2 gap-3">
+                        <div class="col-span-2">
+                            <label class="block text-slate-400 mb-1">Pinecone API Key</label>
+                            <input id="cfg-pinecone-key" type="password" placeholder="pcsk_..." class="w-full bg-slate-800 border border-slate-700 rounded px-2.5 py-1.5 text-slate-200">
+                        </div>
+                        <div>
+                            <label class="block text-slate-400 mb-1">Index Name</label>
+                            <input id="cfg-pinecone-index" type="text" value="customer-support-kb" class="w-full bg-slate-800 border border-slate-700 rounded px-2.5 py-1.5 text-slate-200">
+                        </div>
+                    </div>
+                </div>
+
+                <!-- 3. Email & Department Routing -->
+                <div class="bg-slate-900/70 p-4 rounded-xl border border-slate-700/80 space-y-3">
+                    <div class="flex items-center justify-between">
+                        <h4 class="font-semibold text-slate-200 text-sm flex items-center gap-2">
+                            <i class="fa-solid fa-envelope text-red-400"></i>3. Email & Department Routing (Gmail/SMTP)
+                        </h4>
+                        <button onclick="testConnection('smtp')" class="px-2.5 py-1 bg-slate-800 hover:bg-slate-700 border border-slate-600 rounded text-slate-300 text-xs">Test SMTP</button>
+                    </div>
+                    <div class="grid grid-cols-2 gap-3">
+                        <div>
+                            <label class="block text-slate-400 mb-1">SMTP User / Gmail</label>
+                            <input id="cfg-smtp-user" type="email" placeholder="you@gmail.com" class="w-full bg-slate-800 border border-slate-700 rounded px-2.5 py-1.5 text-slate-200">
+                        </div>
+                        <div>
+                            <label class="block text-slate-400 mb-1">Gmail App Password</label>
+                            <input id="cfg-smtp-pwd" type="password" placeholder="xxxx xxxx xxxx xxxx" class="w-full bg-slate-800 border border-slate-700 rounded px-2.5 py-1.5 text-slate-200">
+                        </div>
+                        <div>
+                            <label class="block text-slate-400 mb-1">Sales Department Email</label>
+                            <input id="cfg-sales-email" type="email" placeholder="sales@company.com" class="w-full bg-slate-800 border border-slate-700 rounded px-2.5 py-1.5 text-slate-200">
+                        </div>
+                        <div>
+                            <label class="block text-slate-400 mb-1">Support Department Email</label>
+                            <input id="cfg-support-email" type="email" placeholder="support@company.com" class="w-full bg-slate-800 border border-slate-700 rounded px-2.5 py-1.5 text-slate-200">
+                        </div>
+                        <div class="col-span-2">
+                            <label class="block text-slate-400 mb-1">Complaint Escalation Email</label>
+                            <input id="cfg-complaint-email" type="email" placeholder="complaints@company.com" class="w-full bg-slate-800 border border-slate-700 rounded px-2.5 py-1.5 text-slate-200">
+                        </div>
+                    </div>
+                </div>
+
+                <!-- 4. Google Sheets & Drive -->
+                <div class="bg-slate-900/70 p-4 rounded-xl border border-slate-700/80 space-y-3">
+                    <div class="flex items-center justify-between">
+                        <h4 class="font-semibold text-slate-200 text-sm flex items-center gap-2">
+                            <i class="fa-solid fa-sheet-plastic text-emerald-400"></i>4. Google Sheets & Drive
+                        </h4>
+                        <button onclick="testConnection('sheets')" class="px-2.5 py-1 bg-slate-800 hover:bg-slate-700 border border-slate-600 rounded text-slate-300 text-xs">Test Sheets</button>
+                    </div>
+                    <div class="grid grid-cols-2 gap-3">
+                        <div class="col-span-2">
+                            <label class="block text-slate-400 mb-1">Google Sheet ID</label>
+                            <input id="cfg-sheet-id" type="text" placeholder="1BxiMVs0XRA5nFMdKvBdBZjgmUUqptlbs74OgvE2upms" class="w-full bg-slate-800 border border-slate-700 rounded px-2.5 py-1.5 text-slate-200">
+                        </div>
+                    </div>
+                </div>
+            </div>
+
+            <!-- Modal Action Buttons -->
+            <div class="flex items-center justify-between pt-2 border-t border-slate-700">
+                <span id="settings-status-msg" class="text-xs text-emerald-400"></span>
+                <div class="flex space-x-2">
+                    <button onclick="closeSettingsModal()" class="px-4 py-2 bg-slate-700 hover:bg-slate-600 text-slate-200 rounded-lg text-xs font-semibold">Cancel</button>
+                    <button onclick="saveSettings()" class="px-4 py-2 bg-blue-600 hover:bg-blue-500 text-white rounded-lg text-xs font-semibold shadow-lg shadow-blue-500/30">Save Changes</button>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <!-- Scripts -->
+    <script src="/static/js/app.js"></script>
+</body>
+</html>

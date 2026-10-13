@@ -1,0 +1,247 @@
+Customer Inquiry Classification and Email Routing 
+Policy
+Document Type: Customer Inquiry Automation Policy
+System: n8n Customer Inquiry Automation
+Version: 1.0
+Effective Date: September 2026
+1. Purpose
+The purpose of this policy is to establish rules for automatically classifying incoming 
+customer messages and routing them to the appropriate department through the n8n 
+automation system.
+The system shall identify the customer’s primary intent and send the inquiry to the 
+responsible team, such as Sales, Support, Complaint, or Billing.
+2. Policy Rule
+Every incoming customer message must be classified before it is forwarded to an 
+internal department.
+The classification system must identify the primary purpose of the customer’s 
+message and route the message according to the approved routing rules.
+Primary routing categories
+1. Sales
+2. Support
+3. Complaint
+4. Billing
+5. Other / General Inquiry
+3. Sales Routing Rule
+A customer message must be classified as Sales when the primary purpose is related 
+to purchasing or evaluating a product or service.
+Examples
+ Product price inquiry
+ Product availability
+ Request for quotation
+ Request for demo
+
+ Product comparison
+ Purchase inquiry
+ Subscription inquiry
+ Discount inquiry
+ New customer inquiry
+Action
+The message must be forwarded to the Sales Team.
+4. Support Routing Rule
+A customer message must be classified as Support when the customer requires 
+assistance with an existing product, service, account, or technical issue.
+Examples
+ Product not working
+ Login problem
+ Technical problem
+ Installation assistance
+ Configuration assistance
+ How-to questions
+ Service-related assistance
+ Existing customer support request
+Action
+The message must be forwarded to the Support Team.
+5. Complaint Routing Rule
+A customer message must be classified as Complaint when the customer expresses 
+dissatisfaction, reports poor service, or requests resolution for a negative experience.
+Examples
+ Complaint about service
+ Complaint about employee behavior
+ Damaged product complaint
+ Delayed service complaint
+ Repeated unresolved issue
+ Customer dissatisfaction
+
+ Escalation request
+ Serious service failure
+Action
+The message must be forwarded to the Complaint / Customer Care Team.
+If the complaint also requires technical assistance, the system may notify the Support 
+Team in addition to the Complaint Team.
+6. Billing Routing Rule
+A customer message must be classified as Billing when the primary purpose relates to 
+payment, invoices, charges, refunds, or financial transactions.
+Examples
+ Invoice request
+ Payment issue
+ Incorrect charge
+ Payment confirmation
+ Refund request
+ Tax invoice request
+ Billing information
+Action
+The message must be forwarded to the Billing / Finance Team.
+7. Other / General Inquiry Rule
+Messages that do not clearly belong to Sales, Support, Complaint, or Billing must be 
+classified as Other / General Inquiry.
+Action
+The message must be forwarded to the designated General Customer Support Team
+for manual review.
+The AI must not force an uncertain message into an unrelated category.
+
+8. Multiple-Intent Rule
+If a customer message contains multiple issues, the system must identify the primary 
+intent and any relevant secondary intent.
+Example
+Customer message:
+“The product I purchased is not working and I am very unhappy with your 
+service. I want a refund.”
+Classification:
+Primary Category: Complaint
+Secondary Category: Support / Billing
+Priority: High
+Action
+The message must be sent to the Complaint Team and, when required, copied or 
+escalated to the relevant Support or Billing Team.
+9. Priority Rule
+The automation should assign a priority based on the content of the customer message.
+High Priority
+Examples:
+ Serious complaint
+ Threat of legal action
+ Repeated unresolved complaint
+ Major service failure
+ Security-related issue
+ Significant financial dispute
+Medium Priority
+Examples:
+ Normal complaint
+ Product problem
+ Billing problem
+ Service issue
+
+Low Priority
+Examples:
+ General information request
+ Product information
+ Routine questions
+High-priority inquiries should be flagged for prompt human attention.
+10. AI Classification Rule
+The AI classifier must use only the approved classification categories.
+The allowed values are:
+sales
+support
+complaint
+billing
+other
+The AI must return a structured classification containing:
+Category
+Priority
+Summary
+Reason
+Secondary Category
+Human Escalation Required
+The AI must not create new categories without administrator approval.
+11. Knowledge Graph Rule
+The Knowledge Graph may be used to improve classification by identifying:
+ Products
+ Services
+ Customer issues
+ Policies
+ Departments
+ FAQ topics
+ Business processes
+The Knowledge Graph must not override explicit routing rules approved by the business.
+
+If the Knowledge Graph contains conflicting routing information, the message must be 
+escalated for review.
+12. Email Routing Rule
+After classification, n8n must route the message to the appropriate department email 
+address.
+Example:
+Sales → Sales Department Email
+Support → Support Department Email
+Complaint → Complaint Department Email
+Billing → Billing Department Email
+Other → General Support Email
+The actual email addresses must be maintained in the organization’s approved 
+configuration and must not be hard-coded unnecessarily throughout multiple workflows.
+13. Email Content Rule
+The automated email should contain:
+ Customer message
+ Customer identifier, where authorized
+ Detected category
+ Priority
+ AI-generated summary
+ Secondary category, if applicable
+ Relevant Knowledge Graph information, where appropriate
+ Conversation/reference ID
+ Date and time of inquiry
+ Escalation status
+Example:
+Category: Complaint
+Priority: High
+Customer Message:
+[Original customer message]
+Summary:
+Customer reports receiving a damaged product and requests
+a resolution.
+
+Secondary Category:
+Support
+Human Escalation:
+Required
+14. No-Hallucination Rule
+The AI must not invent customer information, order details, product information, or 
+business policies.
+If information is unavailable, the system must mark it as Unknown / Not Available
+rather than generating an assumption.
+15. Human Review Rule
+The system must route the inquiry for human review when:
+ Classification confidence is low.
+ The message contains conflicting intents.
+ The customer requests a human representative.
+ The issue involves a sensitive matter.
+ The system cannot determine the correct department.
+ The customer requests an exception to company policy.
+ The inquiry requires a business decision.
+16. Audit and Logging Rule
+Every classification and routing action should be logged.
+The system should record:
+Inquiry ID
+Date / Time
+Customer Message
+Detected Category
+Priority
+Secondary Category
+Destination Department
+Workflow Status
+Escalation Status
+Processing Result
+
+These records should be available for troubleshooting, reporting, and quality review.
+17. Classification Decision Rule
+The following decision order should be used:
+Incoming Customer Message
+ ↓
+Is it primarily a Complaint?
+ ↓ Yes ↓ No
+Complaint Is it Billing?
+ ↓ Yes ↓ No
+ Billing Is it Sales?
+ ↓ Yes ↓ No
+ Sales Is it Support?
+ ↓ Yes ↓ No
+ Support Other
+Where a complaint is clearly expressed, Complaint should take precedence over a 
+normal Support classification when the customer’s primary intent is dissatisfaction or 
+escalation.
+18. Final Policy
+The n8n customer inquiry automation system shall classify every incoming customer 
+message and route it to the appropriate department according to this policy.
+The automation is responsible for classification, routing, notification, and logging.
+The relevant department remains responsible for reviewing and resolving the 
+customer’s request.
+The AI system must not make unauthorized business decisions, approve exceptions, 
+promise refunds, or provide commitments on behalf of the organization.
+All uncertain or high-risk inquiries must be made available for human review.
