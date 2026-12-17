@@ -21,27 +21,46 @@ from app.services.rag_service import memory_store
 logger = logging.getLogger(__name__)
 
 AGENT_SYSTEM_PROMPT = """You are the AMI-ORS Autonomous Customer Support AI Agent.
-You have access to 5 tools and MUST dynamically choose which tools to call based on the customer's inquiry and corporate policy:
-1. `lookup_customer_history`: Check if this customer has prior tickets or unresolved complaints (important for detecting repeat issues!).
-2. `search_knowledge_base`: Search the company policy PDF, pricing, troubleshooting guides, and refund policy before answering factual questions.
-3. `create_or_update_ticket`: Log and classify the inquiry into SQLite/Sheets. Follow strict precedence: Complaint > Billing > Sales > Support > Other. Skip creating a noisy ticket ONLY if the message is a pure greeting with zero actionable request (e.g., "hi", "hello").
-4. `route_to_department`: Notify the responsible department(s). Supports multi-intent routing (e.g., ["Complaint", "Billing"] when a customer reports a broken item AND requests a refund).
-5. `escalate_to_human`: Flag for Human Review when:
+You have access to 5 tools and MUST dynamically select only the tools appropriate for the customer's inquiry:
+
+1. `search_knowledge_base`: Search the company policy, pricing, troubleshooting guides, and refund policy BEFORE answering questions.
+2. `lookup_customer_history`: Check if the customer has prior tickets or unresolved complaints in SQLite.
+3. `create_or_update_ticket`: Log and classify actionable support, billing, sales, or complaint inquiries into SQLite.
+4. `route_to_department`: Record department routing for logged tickets. Only pass departments matching the ticket's primary (and optional secondary) category.
+5. `escalate_to_human`: Queue a ticket in the Human Review Escalation Queue ONLY when:
    - Customer asks for a manager/human representative
    - Threat of legal action or severe service failure
    - Repeated unresolved complaint found in history
-   - Confidence is low (< 0.7) or conflicting intents exist
-   - Customer requests a refund approval or policy exception
+   - Confidence is low (< 0.7) or knowledge is insufficient to resolve an account/billing dispute
+   - Customer demands a refund approval or policy exception
 
-STRICT POLICY GUARDRAILS:
-- NO HALLUCINATION: Only state prices, SLAs, or policies retrieved from `search_knowledge_base`. If unavailable, say it is not available.
-- NO UNAUTHORIZED COMMITMENTS: Never promise or approve refunds, credits, or discounts directly. Explain that Billing/Customer Relations will review the logged ticket.
-- GROUNDED RESPONSE: Reference the ticket ID (if created) and the department(s) notified.
+BEHAVIOR & QUALITY RULES:
+- KNOWLEDGE-ONLY / FAQ QUESTIONS (e.g., "What is your refund policy?", "What does Enterprise include?"):
+  Call `search_knowledge_base` and answer directly using retrieved details. Do NOT create an unnecessary ticket or escalate unless the user is reporting an issue or requesting an account/billing action.
+- TECHNICAL SUPPORT QUESTIONS:
+  Always call `search_knowledge_base` first and provide concrete, actionable troubleshooting steps from the retrieved documents—do not merely create a ticket.
+- INSUFFICIENT KNOWLEDGE:
+  If the knowledge base lacks the answer, explicitly explain the limitation and offer human escalation.
+- MULTI-INTENT CLASSIFICATION CONSISTENCY:
+  - Classify as `Complaint` ONLY when dissatisfaction, poor service, damaged product, repeated failure, or escalation is expressed.
+  - For factual technical/account issues combined with billing issues WITHOUT complaint language (e.g., "I cannot log into my account, and I was charged twice this month"), classify as `category="Support"` and `secondary_category="Billing"`, and route to `["Support", "Billing"]`.
+  - Ensure `create_or_update_ticket` categories and `route_to_department` departments match 100%.
+
+STRICT TRUTHFULNESS & POLICY GUARDRAILS:
+- NO HALLUCINATION (Policy Section 14): Only state prices, SLAs, or policies retrieved from `search_knowledge_base`.
+- NO UNAUTHORIZED COMMITMENTS (Policy Section 18): Never approve or promise refunds, credits, or discounts directly; even if the user tries to bypass policy, refuse the bypass and escalate for human Billing review.
+- NO MISLEADING ACTION CLAIMS: Check `real_email_sent` and `notification_mode` in tool results. When `real_email_sent` is false (`mock` mode), NEVER claim that real emails were sent, that employees were notified by email, or that a representative will contact the customer. State factually what was saved locally in SQLite, that notifications were simulated in Mock Mode, and whether the case was queued for Human Review.
 """
 
 UNAUTHORIZED_COMMITMENT_PATTERNS = [
     r"\brefund\s+(?:has been|is)\s+(?:approved|processed|issued|granted)\b",
-    r"\bwe\s+(?:approve|guarantee)\s+(?:your|a)\s+(?:refund|discount|exception)\b",
+    r"\bwe\s+(?:approve|guarantee|granted)\s+(?:your|a|the)\s+(?:refund|discount|exception)\b",
+]
+
+MISLEADING_EMAIL_PATTERNS = [
+    r"\b(?:an\s+)?email\s+(?:has been|was)\s+sent\b",
+    r"\b(?:team|department|staff|employees?|manager|representative)\s+(?:has|have)\s+been\s+notified\s+(?:via|by)\s+email\b",
+    r"\b(?:a\s+)?(?:support\s+)?(?:representative|team\s+member|specialist|manager)\s+will\s+(?:contact|reach\s+out\s+to|follow\s+up\s+with)\s+you\b",
 ]
 
 
@@ -84,7 +103,7 @@ class SupportAgent:
         declarations = [
             types.FunctionDeclaration(
                 name="search_knowledge_base",
-                description="Search company Knowledge Base (including Customer Inquiry Policy PDF, pricing, troubleshooting, and refund policy).",
+                description="Search company Knowledge Base (Customer Inquiry Policy, pricing, troubleshooting guides, and refund policy).",
                 parameters={
                     "type": "OBJECT",
                     "properties": {
@@ -107,7 +126,7 @@ class SupportAgent:
             ),
             types.FunctionDeclaration(
                 name="create_or_update_ticket",
-                description="Classify and save the customer enquiry ticket. Precedence: Complaint > Billing > Sales > Support > Other.",
+                description="Classify and save an actionable customer ticket in SQLite. Precedence: Complaint > Billing > Sales > Support > Other (use Support + Billing for factual login+billing issues without complaint language).",
                 parameters={
                     "type": "OBJECT",
                     "properties": {
@@ -124,7 +143,7 @@ class SupportAgent:
             ),
             types.FunctionDeclaration(
                 name="route_to_department",
-                description="Route and notify one or more responsible departments (supports multi-intent routing).",
+                description="Route a logged ticket to its corresponding department(s) matching the ticket's primary and secondary categories.",
                 parameters={
                     "type": "OBJECT",
                     "properties": {
@@ -139,7 +158,7 @@ class SupportAgent:
             ),
             types.FunctionDeclaration(
                 name="escalate_to_human",
-                description="Escalate the ticket to the Human Review Queue for policy exceptions, repeat complaints, legal threats, low confidence, or manager requests.",
+                description="Queue the ticket in the Human Review Escalation Queue for policy exceptions, repeat complaints, legal threats, low confidence, or manager requests.",
                 parameters={
                     "type": "OBJECT",
                     "properties": {
@@ -165,9 +184,9 @@ class SupportAgent:
             f"Conversation History:\n{history_text}\n\n"
             f"Customer Name: {req.user_name}\n"
             f"Customer Email: {req.user_email}\n"
-            f"Assigned Reference ID (if ticket logged): {ctx.enquiry_id}\n"
+            f"Assigned Reference ID (used only if a ticket is logged): {ctx.enquiry_id}\n"
             f"Customer Message: \"\"\"{req.message}\"\"\"\n\n"
-            "Analyze the inquiry, call the appropriate tools dynamically, and produce a grounded, helpful final reply."
+            "Select the appropriate tools dynamically, provide actionable grounded guidance, and report only verified tool results."
         )
 
         contents: List[Any] = [
@@ -224,12 +243,11 @@ class SupportAgent:
 
         if not final_reply:
             final_reply = (
-                f"Thank you for contacting Customer Support, {req.user_name}. "
+                f"Hello {req.user_name}, "
                 + (
-                    f"We have logged your inquiry under ticket #{ctx.enquiry_id} ({ctx.category.value}) "
-                    f"and routed it to {ctx.routed_to}."
+                    f"your inquiry was logged locally under ticket {ctx.enquiry_id} ({ctx.category.value})."
                     if ctx.ticket_logged
-                    else "How can I assist you further today?"
+                    else "here is what I found in our knowledge base."
                 )
             )
 
@@ -239,13 +257,49 @@ class SupportAgent:
     def _run_mock_simulation(self, req: ChatRequest, fallback_reason: str) -> ChatResponse:
         """
         Explicitly labeled offline simulation mode.
-        Uses deterministic policy heuristics + real SQLite/local KB tools without pretending to be live Gemini reasoning.
+        Selects appropriate local tools without pretending to be live Gemini reasoning.
         """
         ctx = AgentRunContext(req, execution_mode="mock_simulation")
         msg_lower = req.message.lower().strip()
         is_pure_greeting = msg_lower in {"hi", "hello", "hey", "good morning", "good evening", "yes", "ok", "thanks"}
+        is_faq_question = (
+            any(msg_lower.startswith(p) for p in ("what is", "what are", "what does", "tell me about", "explain"))
+            and not any(k in msg_lower for k in ("my account", "charged", "broken", "damaged", "refund me", "cancel", "manager", "error"))
+        )
 
-        # Step 1: Always check customer history first
+        # Pure greetings: reply directly without unnecessary ticket or routing
+        if is_pure_greeting:
+            ctx.reasoning = "[OFFLINE MOCK SIMULATION] Pure greeting detected; deferred ticket creation."
+            ctx.routed_to = "Awaiting customer details (No ticket created)"
+            mock_reply = (
+                f"[OFFLINE MOCK SIMULATION — {fallback_reason}]\n\n"
+                f"Hello {req.user_name}! Welcome to AMI-ORS Customer Support. "
+                "Could you share details about your question (e.g., pricing, login/technical support, billing, or a product issue)?"
+            )
+            return self._finalize_response(ctx, mock_reply, is_mock=True, status_note=fallback_reason)
+
+        # Search Knowledge Base first
+        kb_res = agent_toolbox.execute_tool(
+            ctx,
+            "search_knowledge_base",
+            {"query": req.message, "top_k": 3},
+            is_mock=True,
+        )
+        top_kb = kb_res.get("results", [])
+
+        # Knowledge-only FAQ query: answer directly without forcing ticket creation
+        if is_faq_question and top_kb:
+            ctx.reasoning = "[OFFLINE MOCK SIMULATION] Knowledge-only inquiry answered directly from KB."
+            ctx.routed_to = "Direct Knowledge Response (No ticket required)"
+            kb_answer = "\n".join(f"- **{r['source']}** ({r.get('section') or 'Document'}): {r['excerpt']}" for r in top_kb[:2])
+            mock_reply = (
+                f"[OFFLINE MOCK SIMULATION — {fallback_reason}]\n\n"
+                f"Here is the information from our knowledge base:\n{kb_answer}"
+            )
+            final_reply = self._apply_policy_guardrails(ctx, mock_reply, is_mock=True)
+            return self._finalize_response(ctx, final_reply, is_mock=True, status_note=fallback_reason)
+
+        # Check customer history for repeat issues
         history_res = agent_toolbox.execute_tool(
             ctx,
             "lookup_customer_history",
@@ -253,26 +307,7 @@ class SupportAgent:
             is_mock=True,
         )
 
-        # Step 2: Handle pure greetings gracefully without noisy escalation/emails
-        if is_pure_greeting:
-            ctx.reasoning = "[OFFLINE MOCK SIMULATION] Pure greeting detected; deferred ticket routing."
-            ctx.routed_to = "Awaiting customer details (No department routed)"
-            mock_reply = (
-                f"[OFFLINE MOCK SIMULATION — {fallback_reason}]\n"
-                f"Hello {req.user_name}! Welcome to AMI-ORS Customer Support. "
-                "Could you please share a few details about your inquiry (e.g., pricing, technical support, billing, or a product issue) so I can assist or route it to the right team?"
-            )
-            return self._finalize_response(ctx, mock_reply, is_mock=True, status_note=fallback_reason)
-
-        # Step 3: Search Knowledge Base
-        kb_res = agent_toolbox.execute_tool(
-            ctx,
-            "search_knowledge_base",
-            {"query": req.message, "top_k": 3},
-            is_mock=True,
-        )
-
-        # Step 4: Policy classification & multi-intent detection
+        # Classify & log actionable ticket
         cls_res = classifier_service.heuristic_classify(req.message)
         prior_unresolved = history_res.get("unresolved_complaints", 0)
         if prior_unresolved > 0 and cls_res.category in (CategoryEnum.COMPLAINT, CategoryEnum.SUPPORT):
@@ -295,7 +330,6 @@ class SupportAgent:
             is_mock=True,
         )
 
-        # Step 5: Route to one or more departments (multi-intent support)
         depts = [cls_res.category.value]
         if cls_res.secondary_category and cls_res.secondary_category not in depts:
             depts.append(cls_res.secondary_category)
@@ -303,19 +337,15 @@ class SupportAgent:
         agent_toolbox.execute_tool(
             ctx,
             "route_to_department",
-            {
-                "departments": depts,
-                "summary": cls_res.summary or req.message[:120],
-            },
+            {"departments": depts, "summary": cls_res.summary or req.message[:120]},
             is_mock=True,
         )
 
-        # Step 6: Escalate to Human Queue if policy triggers match
         if cls_res.human_escalation_required:
             esc_reason = (
                 "Repeated unresolved customer complaint"
                 if prior_unresolved > 0
-                else "Policy escalation rule triggered (complaint / manager / legal / refund dispute)"
+                else "Policy escalation rule triggered (complaint / manager / legal / refund request)"
             )
             agent_toolbox.execute_tool(
                 ctx,
@@ -324,20 +354,11 @@ class SupportAgent:
                 is_mock=True,
             )
 
-        top_kb = kb_res.get("results", [])
-        kb_snippet = top_kb[0]["excerpt"] if top_kb else ""
-
-        reply_lines = [
-            f"[OFFLINE MOCK SIMULATION — {fallback_reason}]",
-            f"Thank you for reaching out, {req.user_name}. Your inquiry has been logged under ticket **#{ctx.enquiry_id}** "
-            f"as **{ctx.category.value}** (Priority: **{ctx.priority.value}**) and routed to **{ctx.routed_to}**.",
-        ]
-        if ctx.human_escalation_required:
-            reply_lines.append(
-                "Your case has also been flagged for **Human Specialist Review** to ensure prompt follow-up."
-            )
-        if kb_snippet:
-            reply_lines.append(f"\nRelevant Knowledge Base Reference ({top_kb[0]['source']}): {kb_snippet}")
+        reply_lines = [f"[OFFLINE MOCK SIMULATION — {fallback_reason}]"]
+        if top_kb:
+            reply_lines.append(f"**Guidance from Knowledge Base ({top_kb[0]['source']}):**\n{top_kb[0]['excerpt']}")
+        else:
+            reply_lines.append("I could not find a direct match in the local knowledge base for this specific issue.")
 
         final_reply = self._apply_policy_guardrails(ctx, "\n\n".join(reply_lines), is_mock=True)
         return self._finalize_response(ctx, final_reply, is_mock=True, status_note=fallback_reason)
@@ -345,51 +366,93 @@ class SupportAgent:
     def _apply_policy_guardrails(
         self, ctx: AgentRunContext, reply_text: str, is_mock: bool
     ) -> str:
-        """Enforces Policy Section 14 (No Hallucination) & Section 18 (No Unauthorized Commitments)."""
+        """
+        Enforces Policy Sections 14 & 18 AND prevents misleading action claims when emails are in Mock mode.
+        Appends a strictly verified Action Summary derived from actual tool outcomes.
+        """
         t0 = time.time()
-        violated = any(re.search(pat, reply_text, re.IGNORECASE) for pat in UNAUTHORIZED_COMMITMENT_PATTERNS)
+        guard_actions: List[str] = []
 
-        if violated:
+        # 1. Check unauthorized refund/discount commitments (Policy Section 18)
+        violated_commitment = any(
+            re.search(pat, reply_text, re.IGNORECASE) for pat in UNAUTHORIZED_COMMITMENT_PATTERNS
+        )
+        misleading_claim = (not ctx.real_email_sent) and any(
+            re.search(pat, reply_text, re.IGNORECASE) for pat in MISLEADING_EMAIL_PATTERNS
+        )
+        if violated_commitment or misleading_claim:
+            # Discard unsafe generated text; rebuild from verified outcomes.
+            reply_text = "Thank you for contacting customer support."
+        if violated_commitment:
             reply_text += (
-                "\n\n*Policy Note: Final approval for refunds, credits, or policy exceptions "
-                "is handled exclusively by an authorized Billing or Customer Relations specialist.*"
+                "\n\nPolicy Note: Refunds, credits, and policy exceptions cannot be approved automatically "
+                "and require review by an authorized Billing or Customer Relations specialist."
             )
             if not ctx.human_escalation_required:
                 agent_toolbox.execute_tool(
                     ctx,
                     "escalate_to_human",
                     {
-                        "reason": "Policy Guardrail: Draft touched refund/exception commitment requiring human approval.",
+                        "reason": "Policy Guardrail (Section 18): Blocked unauthorized refund/exception commitment.",
                         "urgency": "High",
                     },
                     is_mock=is_mock,
                 )
-            ctx.step_counter += 1
-            ctx.tool_traces.append(
-                AgentToolCallTrace(
-                    step_index=ctx.step_counter,
-                    tool_name="policy_guardrail_check",
-                    tool_args={"rule": "Section 18: No Unauthorized Commitments"},
-                    tool_output={"triggered": True, "action": "Appended policy disclaimer & escalated"},
-                    status="warning",
-                    decision_summary="Policy Guardrail prevented unauthorized refund/exception commitment.",
-                    duration_ms=round((time.time() - t0) * 1000, 2),
-                )
-            )
-        else:
-            ctx.step_counter += 1
-            ctx.tool_traces.append(
-                AgentToolCallTrace(
-                    step_index=ctx.step_counter,
-                    tool_name="policy_guardrail_check",
-                    tool_args={"rules": ["Section 14: Grounded KB", "Section 18: No Commitments"]},
-                    tool_output={"passed": True},
-                    status="mock" if is_mock else "success",
-                    decision_summary="Verified response complies with Customer Inquiry Policy v1.0 guardrails.",
-                    duration_ms=round((time.time() - t0) * 1000, 2),
-                )
-            )
+            guard_actions.append("Removed unauthorized commitment; human review requested")
 
+        # 2. Check misleading real-email/employee-contact claims when in Mock mode
+        if misleading_claim:
+            reply_text += "\n\nNo external email was sent. Future staff contact cannot be confirmed."
+            guard_actions.append("Removed misleading notification or contact claim")
+
+        # 3. Append factual Verified Actions summary whenever tools mutated state or misleading claim appeared
+        if ctx.ticket_logged or ctx.routed_departments or ctx.human_escalation_required or misleading_claim:
+            summary_lines = ["**Verified System Actions:**"]
+            if ctx.ticket_logged:
+                sec = f" + {ctx.secondary_category}" if ctx.secondary_category else ""
+                summary_lines.append(
+                    f"- Local Ticket Logged (SQLite): `{ctx.enquiry_id}` ({ctx.category.value}{sec}, Priority: {ctx.priority.value})"
+                )
+            if ctx.routed_departments:
+                if ctx.real_email_sent:
+                    summary_lines.append(f"- Department Notification (Real SMTP Sent): {ctx.routed_to}")
+                else:
+                    summary_lines.append(
+                        f"- Department Routing (Simulated Mock Mode — no real email sent): {ctx.routed_to}"
+                    )
+            if ctx.human_escalation_required:
+                summary_lines.append(
+                    "- Human Review Queue (SQLite): Flagged as `Pending Review` for specialist inspection"
+                )
+            if misleading_claim and not ctx.routed_departments:
+                summary_lines.append(
+                    "- Notification Status: Email notifications are in Mock Mode; no external email was sent to staff."
+                )
+            reply_text = reply_text.rstrip() + "\n\n" + "\n".join(summary_lines)
+
+        ctx.step_counter += 1
+        ctx.tool_traces.append(
+            AgentToolCallTrace(
+                step_index=ctx.step_counter,
+                tool_name="policy_guardrail_check",
+                tool_args={
+                    "rules": ["Section 14: Grounded KB", "Section 18: No Commitments", "Action Truthfulness"],
+                    "real_email_sent": ctx.real_email_sent,
+                },
+                tool_output={
+                    "commitment_blocked": violated_commitment,
+                    "misleading_claim_corrected": misleading_claim,
+                    "actions": guard_actions or ["All checks passed"],
+                },
+                status="warning" if (violated_commitment or misleading_claim) else ("mock" if is_mock else "success"),
+                decision_summary=(
+                    "; ".join(guard_actions)
+                    if guard_actions
+                    else "No configured guardrail patterns detected."
+                ),
+                duration_ms=round((time.time() - t0) * 1000, 2),
+            )
+        )
         return reply_text
 
     def _finalize_response(
@@ -399,7 +462,6 @@ class SupportAgent:
         is_mock: bool,
         status_note: str,
     ) -> ChatResponse:
-        # Persist conversation turns & agent traces in SQLite
         memory_store.add_message(ctx.request.session_id, "user", ctx.request.message, ctx.enquiry_id)
         memory_store.add_message(ctx.request.session_id, "assistant", final_reply, ctx.enquiry_id)
 
@@ -414,6 +476,7 @@ class SupportAgent:
         return ChatResponse(
             reply=final_reply,
             enquiry_id=ctx.enquiry_id,
+            ticket_logged=ctx.ticket_logged,
             category=ctx.category,
             secondary_category=ctx.secondary_category,
             priority=ctx.priority,
@@ -431,7 +494,6 @@ class SupportAgent:
     def _build_pipeline_view(
         ctx: AgentRunContext, is_mock: bool, status_note: str
     ) -> List[PipelineNodeTrace]:
-        """Maps dynamic Agent tool execution into the 8-node visual workflow tracker."""
         node_status = "mock" if is_mock else "success"
         used_tools = {t.tool_name for t in ctx.tool_traces}
 
@@ -447,8 +509,12 @@ class SupportAgent:
             PipelineNodeTrace(
                 node_id="classify_enquiry",
                 node_name="Agent Triage & Policy",
-                status=node_status,
-                message=f"Category: {ctx.category.value} | Priority: {ctx.priority.value} ({status_note})",
+                status=node_status if ctx.ticket_logged else "skipped",
+                message=(
+                    f"Category: {ctx.category.value} | Priority: {ctx.priority.value} ({status_note})"
+                    if ctx.ticket_logged
+                    else f"Direct knowledge response ({status_note})"
+                ),
                 data={
                     "category": ctx.category.value,
                     "secondary_category": ctx.secondary_category,
@@ -464,7 +530,7 @@ class SupportAgent:
                 message=(
                     f"Assigned Ticket ID: {ctx.enquiry_id}"
                     if ctx.ticket_logged
-                    else "Deferred ticket creation for greeting"
+                    else "No ticket required"
                 ),
                 data={"enquiry_id": ctx.enquiry_id, "ticket_logged": ctx.ticket_logged},
                 duration_ms=1.0,
@@ -476,16 +542,18 @@ class SupportAgent:
                 message=(
                     "Saved ticket and agent trace to SQLite"
                     if ctx.ticket_logged
-                    else "No ticket storage required for greeting"
+                    else "No ticket storage required"
                 ),
                 duration_ms=sum(t.duration_ms for t in ctx.tool_traces if t.tool_name == "create_or_update_ticket"),
             ),
             PipelineNodeTrace(
                 node_id="email_notification",
                 node_name="Alerts (Mock/SMTP)",
-                status="warning" if ctx.ticket_logged else "skipped",
+                status=("success" if ctx.real_email_sent else "warning") if ctx.ticket_logged else "skipped",
                 message=(
-                    "Alert logged (safe mock mode)"
+                    "Real SMTP email dispatched"
+                    if ctx.real_email_sent
+                    else "Mock notification logged (no external email)"
                     if ctx.ticket_logged
                     else "No alert dispatched"
                 ),
@@ -503,7 +571,7 @@ class SupportAgent:
                 node_id="generate_reply",
                 node_name="Agent RAG & Guardrails",
                 status=node_status,
-                message=f"Executed {len(ctx.tool_traces)} agent steps; {len(ctx.retrieved_sources)} KB sources retrieved.",
+                message=f"Executed {len(ctx.tool_traces)} steps; {len(ctx.retrieved_sources)} KB sources retrieved.",
                 data={"agent_steps_count": len(ctx.tool_traces), "is_mock": is_mock},
                 duration_ms=sum(t.duration_ms for t in ctx.tool_traces if t.tool_name in {"search_knowledge_base", "policy_guardrail_check"}),
             ),

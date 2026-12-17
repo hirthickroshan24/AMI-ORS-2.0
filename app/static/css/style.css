@@ -684,8 +684,64 @@ code, pre, .mono {
 }
 
 .bubble-text {
-    white-space: pre-wrap;
     word-break: break-word;
+    line-height: 1.55;
+}
+
+.md-heading {
+    font-weight: 700;
+    font-size: 13.5px;
+    margin: 8px 0 4px;
+    color: var(--text-primary);
+}
+
+.md-list {
+    margin: 6px 0;
+    padding-left: 18px;
+}
+
+.md-list li {
+    margin-bottom: 3px;
+}
+
+.md-code {
+    font-family: var(--font-mono);
+    font-size: 12px;
+    background: #f1f5f9;
+    color: #0f172a;
+    padding: 1px 5px;
+    border-radius: 5px;
+    border: 1px solid #e2e8f0;
+}
+
+.bubble.is-user .md-code {
+    background: rgba(255, 255, 255, 0.2);
+    color: #ffffff;
+    border-color: rgba(255, 255, 255, 0.25);
+}
+
+.citation-item {
+    padding: 7px 9px;
+    border-radius: 7px;
+    background: #ffffff;
+    border: 1px solid var(--border-color);
+    margin-top: 5px;
+}
+
+.citation-header {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    gap: 6px;
+    font-weight: 700;
+    color: var(--text-primary);
+    margin-bottom: 3px;
+}
+
+.citation-excerpt {
+    color: var(--text-secondary);
+    font-size: 11px;
+    line-height: 1.4;
 }
 
 .meta-facts {

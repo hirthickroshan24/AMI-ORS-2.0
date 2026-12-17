@@ -193,7 +193,7 @@ def test_agent_dynamic_gemini_tool_loop_with_mocked_sdk(monkeypatch):
         return SimpleNamespace(candidates=[SimpleNamespace(content=SimpleNamespace(role="model", parts=parts))])
 
     fake_client = SimpleNamespace(models=SimpleNamespace(generate_content=fake_generate_content))
-    from app.services import llm_client
+    from app.services.llm_client import llm_client
     monkeypatch.setattr(llm_client, "get_genai_client", lambda: fake_client)
 
     res = support_agent.run(
@@ -205,6 +205,7 @@ def test_agent_dynamic_gemini_tool_loop_with_mocked_sdk(monkeypatch):
         )
     )
     assert res.execution_mode == "gemini_agent"
+    assert turn_counter["count"] == 3
     assert res.is_mock is False
     assert res.category == CategoryEnum.COMPLAINT
     assert res.secondary_category == "Billing"
@@ -226,6 +227,7 @@ def test_policy_guardrail_blocks_unauthorized_refund_promise():
         ctx, "Good news! Your refund has been approved immediately.", is_mock=True
     )
     assert "Policy Note" in guarded
+    assert "refund has been approved" not in guarded.lower()
     assert ctx.human_escalation_required is True
 
 
@@ -245,3 +247,18 @@ def test_email_html_escaping_and_mock_logging():
     dispatch = notification_service.notify_support(enriched)
     assert dispatch["simulated"] is True
     assert dispatch["mode"] == "mock"
+
+
+@pytest.mark.parametrize("unsafe_reply", [
+    "An email has been sent to staff.",
+    "A representative will contact you tomorrow.",
+    "Your refund has been approved. An email has been sent.",
+])
+def test_guardrail_removes_misleading_action_claims(unsafe_reply):
+    req = ChatRequest(message="Please review my issue", user_name="QA", user_email="qa@example.com")
+    ctx = AgentRunContext(req, execution_mode="mock_simulation")
+    guarded = support_agent._apply_policy_guardrails(ctx, unsafe_reply, is_mock=True)
+    assert unsafe_reply not in guarded
+    assert "No external email was sent" in guarded
+    assert "refund has been approved" not in guarded.lower()
+    assert ctx.tool_traces[-1].tool_output["misleading_claim_corrected"] is True

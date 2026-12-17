@@ -1,5 +1,6 @@
 import io
 import logging
+import re
 import time
 import uuid
 from pathlib import Path
@@ -16,7 +17,7 @@ ALLOWED_KB_EXTENSIONS = {".txt", ".md", ".pdf", ".csv", ".json"}
 
 
 class KnowledgeBaseIngestionService:
-    """Secure document ingestion: validates filenames, extracts PDF/text content, chunks, and indexes."""
+    """Secure document ingestion: validates filenames, extracts PDF/text pages & sections, chunks, and indexes."""
 
     def __init__(self):
         self.settings = get_settings()
@@ -36,65 +37,129 @@ class KnowledgeBaseIngestionService:
         return cleaned
 
     @staticmethod
-    def extract_text_from_bytes(filename: str, content_bytes: bytes) -> str:
-        """Extracts plain text from real PDFs (%PDF header) or UTF-8 text documents."""
+    def extract_pages_from_bytes(filename: str, content_bytes: bytes) -> List[Dict[str, Any]]:
+        """Extracts page-aware text from real PDFs (%PDF header) or plain text documents."""
         ext = Path(filename).suffix.lower()
         if ext == ".pdf" and content_bytes.lstrip().startswith(b"%PDF"):
             from pypdf import PdfReader
 
             reader = PdfReader(io.BytesIO(content_bytes))
-            pages_text = []
-            for page in reader.pages:
-                extracted = page.extract_text() or ""
-                if extracted.strip():
-                    pages_text.append(extracted.strip())
-            text = "\n\n".join(pages_text)
-            if not text.strip():
+            pages: List[Dict[str, Any]] = []
+            for idx, page in enumerate(reader.pages, start=1):
+                extracted = (page.extract_text() or "").strip()
+                if extracted:
+                    pages.append({"page": idx, "text": extracted})
+            if not pages:
                 raise ValueError("PDF contains no extractable text.")
-            return text
+            return pages
 
-        return content_bytes.decode("utf-8", errors="ignore")
+        decoded = content_bytes.decode("utf-8", errors="ignore")
+        return [{"page": None, "text": decoded}]
+
+    @staticmethod
+    def extract_text_from_bytes(filename: str, content_bytes: bytes) -> str:
+        pages = KnowledgeBaseIngestionService.extract_pages_from_bytes(filename, content_bytes)
+        return "\n\n".join(p["text"] for p in pages)
+
+    @staticmethod
+    def extract_pages_from_path(file_path: Path) -> List[Dict[str, Any]]:
+        return KnowledgeBaseIngestionService.extract_pages_from_bytes(
+            file_path.name, file_path.read_bytes()
+        )
 
     @staticmethod
     def extract_text_from_path(file_path: Path) -> str:
-        """Reads and extracts text from a local KB file (PDF or text)."""
-        if file_path.suffix.lower() == ".pdf":
-            return KnowledgeBaseIngestionService.extract_text_from_bytes(
-                file_path.name, file_path.read_bytes()
-            )
-        return file_path.read_text(encoding="utf-8", errors="ignore")
+        pages = KnowledgeBaseIngestionService.extract_pages_from_path(file_path)
+        return "\n\n".join(p["text"] for p in pages)
+
+    @staticmethod
+    def _detect_section_header(line: str) -> Optional[str]:
+        stripped = line.strip()
+        if not stripped or len(stripped) > 90:
+            return None
+        if re.match(r"^#{1,3}\s+\S+", stripped):
+            return stripped.lstrip("#").strip()
+        if re.match(r"^\d{1,2}\.\s+[A-Z][A-Za-z0-9 /&()-]{2,65}$", stripped):
+            return stripped
+        return None
+
+    def chunk_pages(
+        self,
+        pages: List[Dict[str, Any]],
+        source_name: str,
+        chunk_size: int = 160,
+        overlap: int = 25,
+    ) -> List[DocumentChunk]:
+        """Splits page-aware text into chunks while preserving page numbers and section headings."""
+        chunks: List[DocumentChunk] = []
+        chunk_idx = 0
+
+        for page_obj in pages:
+            page_num = page_obj.get("page")
+            raw_text = page_obj.get("text", "")
+            lines = raw_text.splitlines()
+
+            current_section: Optional[str] = None
+            section_blocks: List[Dict[str, Any]] = []
+            buffer_lines: List[str] = []
+
+            for line in lines:
+                hdr = self._detect_section_header(line)
+                if hdr:
+                    if buffer_lines:
+                        section_blocks.append({"section": current_section, "text": "\n".join(buffer_lines)})
+                        buffer_lines = []
+                    current_section = hdr
+                buffer_lines.append(line)
+
+            if buffer_lines:
+                section_blocks.append({"section": current_section, "text": "\n".join(buffer_lines)})
+
+            for block in section_blocks:
+                words = block["text"].split()
+                if not words:
+                    continue
+                start = 0
+                while start < len(words):
+                    end = min(start + chunk_size, len(words))
+                    chunk_content = " ".join(words[start:end])
+                    doc_id = f"{source_name}_chunk_{chunk_idx}_{uuid.uuid4().hex[:6]}"
+                    meta: Dict[str, Any] = {
+                        "source": source_name,
+                        "chunk_index": chunk_idx,
+                    }
+                    if page_num is not None:
+                        meta["page"] = page_num
+                    if block["section"]:
+                        meta["section"] = block["section"]
+
+                    chunks.append(
+                        DocumentChunk(
+                            doc_id=doc_id,
+                            source_name=source_name,
+                            chunk_index=chunk_idx,
+                            text=chunk_content,
+                            metadata=meta,
+                        )
+                    )
+                    chunk_idx += 1
+                    if end == len(words):
+                        break
+                    start += max(chunk_size - overlap, 1)
+
+        return chunks
 
     def chunk_text(
         self, text: str, source_name: str, chunk_size: int = 250, overlap: int = 40
     ) -> List[DocumentChunk]:
-        """Splits document text into overlapping word chunks for retrieval."""
-        words = text.split()
-        chunks: List[DocumentChunk] = []
-        start = 0
-        chunk_idx = 0
-
-        while start < len(words):
-            end = min(start + chunk_size, len(words))
-            chunk_content = " ".join(words[start:end])
-            doc_id = f"{source_name}_chunk_{chunk_idx}_{uuid.uuid4().hex[:6]}"
-            chunks.append(
-                DocumentChunk(
-                    doc_id=doc_id,
-                    source_name=source_name,
-                    chunk_index=chunk_idx,
-                    text=chunk_content,
-                    metadata={"source": source_name, "chunk_index": chunk_idx},
-                )
-            )
-            chunk_idx += 1
-            if end == len(words):
-                break
-            start += max(chunk_size - overlap, 1)
-
-        return chunks
+        return self.chunk_pages(
+            pages=[{"page": None, "text": text}],
+            source_name=source_name,
+            chunk_size=chunk_size,
+            overlap=overlap,
+        )
 
     def download_from_google_drive(self, file_id: str) -> Optional[bytes]:
-        """Downloads raw bytes of a file from Google Drive using Service Account credentials."""
         self.settings = get_settings()
         creds_path = self.settings.resolve_path(self.settings.GOOGLE_SERVICE_ACCOUNT_FILE)
         if not creds_path.exists():
@@ -124,7 +189,6 @@ class KnowledgeBaseIngestionService:
             return None
 
     def index_to_pinecone(self, chunks: List[DocumentChunk]) -> Dict[str, Any]:
-        """Indexes chunks into Pinecone if configured, otherwise reports local KB availability."""
         self.settings = get_settings()
         api_key = self.settings.PINECONE_API_KEY
         index_name = self.settings.PINECONE_INDEX_NAME
@@ -156,17 +220,16 @@ class KnowledgeBaseIngestionService:
             vectors = []
             for chunk in chunks:
                 emb = llm_client.get_embedding(chunk.text, dimension=dim)
-                vectors.append(
-                    {
-                        "id": chunk.doc_id,
-                        "values": emb,
-                        "metadata": {
-                            "text": chunk.text,
-                            "source": chunk.source_name,
-                            "chunk_index": chunk.chunk_index,
-                        },
-                    }
-                )
+                md = {
+                    "text": chunk.text,
+                    "source": chunk.source_name,
+                    "chunk_index": chunk.chunk_index,
+                }
+                if "page" in chunk.metadata:
+                    md["page"] = chunk.metadata["page"]
+                if "section" in chunk.metadata:
+                    md["section"] = chunk.metadata["section"]
+                vectors.append({"id": chunk.doc_id, "values": emb, "metadata": md})
 
             batch_size = 50
             for i in range(0, len(vectors), batch_size):
@@ -182,14 +245,14 @@ class KnowledgeBaseIngestionService:
     ) -> IngestResponse:
         t0 = time.time()
         safe_name = self.sanitize_filename(filename)
-        text = self.extract_text_from_bytes(safe_name, content_bytes)
+        pages = self.extract_pages_from_bytes(safe_name, content_bytes)
 
         kb_dir = target_dir or self.kb_dir
         kb_dir.mkdir(parents=True, exist_ok=True)
         local_file = kb_dir / safe_name
         local_file.write_bytes(content_bytes)
 
-        chunks = self.chunk_text(text, safe_name)
+        chunks = self.chunk_pages(pages, safe_name)
         index_res = self.index_to_pinecone(chunks)
 
         duration = (time.time() - t0) * 1000.0

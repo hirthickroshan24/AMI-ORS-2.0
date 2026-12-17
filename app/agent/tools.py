@@ -41,8 +41,10 @@ class AgentRunContext:
         self.sentiment: SentimentEnum = SentimentEnum.NEUTRAL
         self.confidence: float = 0.9
         self.reasoning: str = "Pending evaluation"
-        self.routed_to: str = "Not routed yet"
+        self.routed_to: str = "No department routing required"
         self.routed_departments: List[str] = []
+        self.real_email_sent: bool = False
+        self.simulated_notification: bool = False
         self.human_escalation_required: bool = False
         self.escalation_reason: Optional[str] = None
         self.retrieved_sources: List[Dict[str, Any]] = []
@@ -121,7 +123,6 @@ class AgentToolbox:
             else:
                 output = {"error": f"Unknown tool '{tool_name}'"}
                 summary = f"Rejected unknown tool call '{tool_name}'."
-                status = "error"
                 duration = round((time.time() - t0) * 1000, 2)
                 ctx.tool_traces.append(
                     AgentToolCallTrace(
@@ -129,7 +130,7 @@ class AgentToolbox:
                         tool_name=tool_name,
                         tool_args=_sanitize_for_trace(raw_args),
                         tool_output=output,
-                        status=status,
+                        status="error",
                         decision_summary=summary,
                         duration_ms=duration,
                     )
@@ -185,16 +186,33 @@ class AgentToolbox:
 
     def _tool_search_kb(self, ctx: AgentRunContext, args: SearchKBInput):
         results = kb_tool.search(args.query, top_k=args.top_k)
-        ctx.retrieved_sources = results
+
+        # Merge & deduplicate across multiple search calls within the same run
+        combined = list(ctx.retrieved_sources) + list(results)
+        seen = set()
+        deduped: List[Dict[str, Any]] = []
+        for r in combined:
+            if (r.get("score") or 0) <= 0:
+                continue
+            key = (r.get("source"), r.get("section") or "", (r.get("excerpt") or r.get("text", ""))[:70])
+            if key in seen:
+                continue
+            seen.add(key)
+            deduped.append(r)
+        deduped.sort(key=lambda x: x.get("score", 0), reverse=True)
+        ctx.retrieved_sources = deduped[:5]
+
         snippets = [
             {
                 "source": r["source"],
+                "page": r.get("page"),
+                "section": r.get("section"),
                 "score": r["score"],
-                "excerpt": r["text"][:320],
+                "excerpt": r.get("excerpt") or r["text"][:240],
             }
             for r in results
         ]
-        summary = f"Searched Knowledge Base for '{args.query[:60]}' ({len(snippets)} snippets retrieved)."
+        summary = f"Searched Knowledge Base for '{args.query[:60]}' ({len(snippets)} relevant snippet(s) retrieved)."
         return {"matches_found": len(snippets), "results": snippets}, summary
 
     def _tool_lookup_history(self, ctx: AgentRunContext, args: LookupHistoryInput):
@@ -204,7 +222,6 @@ class AgentToolbox:
             enquiry_id=args.enquiry_id,
             limit=5,
         )
-        # Exclude current in-flight enquiry ID if already saved
         prior = [r for r in records if r["enquiry_id"] != ctx.enquiry_id]
         ctx.history_matches = prior
         compact = [
@@ -235,7 +252,10 @@ class AgentToolbox:
         self, ctx: AgentRunContext, args: CreateOrUpdateTicketInput
     ):
         ctx.category = args.category
-        ctx.secondary_category = args.secondary_category.value if args.secondary_category else None
+        if args.secondary_category and args.secondary_category != args.category:
+            ctx.secondary_category = args.secondary_category.value
+        else:
+            ctx.secondary_category = None
         ctx.priority = args.priority
         ctx.sentiment = args.sentiment
         ctx.confidence = args.confidence
@@ -253,28 +273,44 @@ class AgentToolbox:
             escalation_reason=ctx.escalation_reason,
             execution_mode=ctx.execution_mode,
         )
-        # Also send general admin alert once on ticket creation (in mock mode by default)
         admin_alert = notification_service.send_general_notification(enquiry)
+        real_admin_sent = bool(admin_alert.get("sent") and not admin_alert.get("simulated", True))
+        if real_admin_sent:
+            ctx.real_email_sent = True
+        else:
+            ctx.simulated_notification = True
 
         sec_note = f" + {ctx.secondary_category}" if ctx.secondary_category else ""
-        summary = f"Logged ticket {enquiry.enquiry_id} as {enquiry.category.value}{sec_note} ({enquiry.priority.value} priority)."
+        summary = f"Logged local ticket {enquiry.enquiry_id} as {enquiry.category.value}{sec_note} ({enquiry.priority.value} priority)."
         return {
             "enquiry_id": enquiry.enquiry_id,
             "category": enquiry.category.value,
             "secondary_category": ctx.secondary_category,
             "priority": enquiry.priority.value,
-            "stored_locally": res.get("stored_locally", True),
+            "stored_in_sqlite": res.get("stored_locally", True),
             "stored_in_google_sheets": res.get("stored_in_google_sheets", False),
-            "admin_alert_mode": admin_alert.get("mode", "mock"),
+            "admin_notification_mode": admin_alert.get("mode", "mock"),
+            "real_email_sent": real_admin_sent,
         }, summary
 
     def _tool_route_department(self, ctx: AgentRunContext, args: RouteDepartmentInput):
+        # Enforce 1-to-1 consistency with logged ticket intents
+        if ctx.ticket_logged:
+            consistent_depts: List[CategoryEnum] = [ctx.category]
+            if ctx.secondary_category:
+                sec_enum = CategoryEnum(ctx.secondary_category)
+                if sec_enum not in consistent_depts:
+                    consistent_depts.append(sec_enum)
+            target_depts = consistent_depts
+        else:
+            target_depts = list(dict.fromkeys(args.departments))
+
         if not ctx.enriched_enquiry:
             ctx.enriched_enquiry = ctx.build_enquiry()
 
         route_res = category_router.route_and_notify(
             ctx.enriched_enquiry,
-            departments=args.departments,
+            departments=target_depts,
             summary=args.summary,
         )
         ctx.routed_to = route_res["routed_to"]
@@ -282,15 +318,22 @@ class AgentToolbox:
         if ctx.ticket_logged:
             db_manager.update_enquiry_routing(ctx.enquiry_id, ctx.routed_to)
 
-        summary = f"Routed enquiry to: {ctx.routed_to}."
+        dispatches = route_res.get("dispatches", [])
+        real_sent = any(d.get("sent") and not d.get("simulated", True) for d in dispatches)
+        if real_sent:
+            ctx.real_email_sent = True
+        elif dispatches:
+            ctx.simulated_notification = True
+
+        notif_mode = dispatches[0].get("mode", "mock") if dispatches else "none"
+        mode_desc = "real SMTP email sent" if real_sent else "simulated mock notification logged (no external email sent)"
+        summary = f"Routed enquiry to {ctx.routed_to} ({mode_desc})."
         return {
             "routed_to": ctx.routed_to,
             "departments": ctx.routed_departments,
-            "notification_mode": (
-                route_res["dispatches"][0].get("mode", "mock")
-                if route_res["dispatches"]
-                else "none"
-            ),
+            "notification_mode": notif_mode,
+            "real_email_sent": real_sent,
+            "simulated": not real_sent,
         }, summary
 
     def _tool_escalate_to_human(self, ctx: AgentRunContext, args: EscalateHumanInput):
@@ -300,7 +343,6 @@ class AgentToolbox:
             ctx.priority = args.urgency
 
         if not ctx.ticket_logged:
-            # Ensure ticket exists before creating escalation record
             fallback_ticket = CreateOrUpdateTicketInput(
                 category=ctx.category,
                 secondary_category=CategoryEnum(ctx.secondary_category) if ctx.secondary_category else None,
@@ -320,7 +362,7 @@ class AgentToolbox:
             priority=ctx.priority.value,
             reason=args.reason,
         )
-        summary = f"Escalated ticket {ctx.enquiry_id} to Human Review Queue ({args.urgency.value})."
+        summary = f"Queued ticket {ctx.enquiry_id} in Human Review Escalation Queue ({args.urgency.value})."
         return {
             "escalated": True,
             "enquiry_id": ctx.enquiry_id,

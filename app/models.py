@@ -102,6 +102,7 @@ class AgentToolCallTrace(BaseModel):
 class ChatResponse(BaseModel):
     reply: str
     enquiry_id: str
+    ticket_logged: bool = False
     category: CategoryEnum
     secondary_category: Optional[str] = None
     priority: PriorityEnum = PriorityEnum.MEDIUM

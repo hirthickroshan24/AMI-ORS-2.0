@@ -1,4 +1,4 @@
-// AMI-ORS 2.0 — Self-Contained SaaS Frontend Controller (XSS-Safe, Zero CDN Dependencies)
+// AMI-ORS 2.0 — Self-Contained SaaS Frontend Controller (XSS-Safe Markdown + Rich Citations)
 
 const sessionId = "session-" + Math.random().toString(36).substring(2, 9);
 const nodesList = [
@@ -36,6 +36,72 @@ function escapeHtml(value) {
         .replace(/>/g, "&gt;")
         .replace(/"/g, "&quot;")
         .replace(/'/g, "&#39;");
+}
+
+function formatInlineMarkdown(escapedLine) {
+    // Runs ONLY on already-HTML-escaped text so XSS is impossible
+    return escapedLine
+        .replace(/`([^`]+)`/g, '<code class="md-code">$1</code>')
+        .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>")
+        .replace(/(^|[^*])\*([^*]+)\*(?!\*)/g, "$1<em>$2</em>");
+}
+
+function renderSafeMarkdown(rawText) {
+    const escaped = escapeHtml(rawText);
+    const lines = escaped.split(/\r?\n/);
+    const out = [];
+    let listType = null; // "ul" | "ol"
+
+    const closeList = () => {
+        if (listType) {
+            out.push(`</${listType}>`);
+            listType = null;
+        }
+    };
+
+    for (const line of lines) {
+        const trimmed = line.trim();
+        if (!trimmed) {
+            closeList();
+            out.push('<div style="height:6px;"></div>');
+            continue;
+        }
+
+        const headingMatch = trimmed.match(/^#{1,3}\s+(.+)$/);
+        if (headingMatch) {
+            closeList();
+            out.push(`<div class="md-heading">${formatInlineMarkdown(headingMatch[1])}</div>`);
+            continue;
+        }
+
+        const ulMatch = trimmed.match(/^[-*]\s+(.+)$/);
+        if (ulMatch) {
+            if (listType !== "ul") {
+                closeList();
+                listType = "ul";
+                out.push('<ul class="md-list">');
+            }
+            out.push(`<li>${formatInlineMarkdown(ulMatch[1])}</li>`);
+            continue;
+        }
+
+        const olMatch = trimmed.match(/^\d+\.\s+(.+)$/);
+        if (olMatch) {
+            if (listType !== "ol") {
+                closeList();
+                listType = "ol";
+                out.push('<ol class="md-list">');
+            }
+            out.push(`<li>${formatInlineMarkdown(olMatch[1])}</li>`);
+            continue;
+        }
+
+        closeList();
+        out.push(`<div>${formatInlineMarkdown(trimmed)}</div>`);
+    }
+
+    closeList();
+    return out.join("");
 }
 
 document.addEventListener("DOMContentLoaded", () => {
@@ -122,7 +188,7 @@ function setSamplePrompt(type) {
         support: "Hello, my team is getting an authentication timeout error when configuring our API key. How do we resolve this?",
         billing: "Could you send a copy of our latest tax invoice and verify a double charge on our subscription?",
         complaint: "This service has been failing all morning and my previous ticket was ignored. I want to speak to a manager immediately!",
-        multi: "The product I purchased arrived damaged and I am very unhappy with the delay. I want a full refund and technical help."
+        multi: "I cannot log into my account, and I was charged twice this month."
     };
     input.value = prompts[type] || "";
     input.focus();
@@ -183,11 +249,11 @@ async function handleChatSubmit(e) {
         updatePipelineNodes(data.pipeline_trace || []);
         renderAgentTimeline(data.agent_steps || [], data.is_mock);
 
-        document.getElementById("trace-enquiry-id").textContent = data.enquiry_id;
+        document.getElementById("trace-enquiry-id").textContent = data.ticket_logged ? data.enquiry_id : "DIRECT KB";
         const totalMs = (data.agent_steps || []).reduce((a, c) => a + (c.duration_ms || 0), 0).toFixed(0);
         const modeTag = data.is_mock ? "OFFLINE MOCK" : "GEMINI LIVE";
         document.getElementById("pipeline-status-text").textContent =
-            `${modeTag} • ${data.agent_steps.length} steps in ${totalMs}ms • Routed: ${data.routed_to}`;
+            `${modeTag} • ${data.agent_steps.length} steps in ${totalMs}ms • ${data.routed_to}`;
 
         appendChatMessage(
             "assistant",
@@ -295,9 +361,13 @@ function appendChatMessage(role, sender, text, meta = null) {
     let citationsHtml = "";
 
     if (meta && meta.category) {
-        pillsHtml += `<span class="pill ${getCategoryPillClass(meta.category)}">${escapeHtml(meta.category)}</span>`;
-        if (meta.secondary_category) {
-            pillsHtml += `<span class="pill pill-indigo">+${escapeHtml(meta.secondary_category)}</span>`;
+        if (meta.ticket_logged) {
+            pillsHtml += `<span class="pill ${getCategoryPillClass(meta.category)}">${escapeHtml(meta.category)}</span>`;
+            if (meta.secondary_category) {
+                pillsHtml += `<span class="pill pill-indigo">+${escapeHtml(meta.secondary_category)}</span>`;
+            }
+        } else {
+            pillsHtml += `<span class="pill pill-indigo">Direct Answer</span>`;
         }
         if (meta.human_escalation_required) {
             pillsHtml += `<span class="pill pill-complaint">HITL Escalated</span>`;
@@ -306,22 +376,42 @@ function appendChatMessage(role, sender, text, meta = null) {
             ? `<span class="pill pill-mock">Mock Simulation</span>`
             : `<span class="pill pill-teal">Gemini Live</span>`;
 
-        metaFactsHtml = `
-            <div class="meta-facts">
-                <div><strong>Ticket:</strong> <span class="mono">${escapeHtml(meta.enquiry_id)}</span> • <strong>Priority:</strong> ${escapeHtml(meta.priority)} • <strong>Sentiment:</strong> ${escapeHtml(meta.sentiment)}</div>
-                <div><strong>Routed Department(s):</strong> ${escapeHtml(meta.routed_to)}</div>
-            </div>
-        `;
+        if (meta.ticket_logged) {
+            metaFactsHtml = `
+                <div class="meta-facts">
+                    <div><strong>Ticket (SQLite):</strong> <span class="mono">${escapeHtml(meta.enquiry_id)}</span> • <strong>Priority:</strong> ${escapeHtml(meta.priority)} • <strong>Sentiment:</strong> ${escapeHtml(meta.sentiment)}</div>
+                    <div><strong>Routing:</strong> ${escapeHtml(meta.routed_to)}</div>
+                </div>
+            `;
+        }
     }
 
-    if (meta && Array.isArray(meta.retrieved_sources) && meta.retrieved_sources.length > 0) {
-        citationsHtml = `
-            <div class="citations-box">
-                <div style="font-weight:700; color:var(--indigo); margin-bottom:4px;">Knowledge Base Citations:</div>
-                ${meta.retrieved_sources.map(s => `<div class="mono">${escapeHtml(s.source)} (score: ${escapeHtml(s.score)})</div>`).join("")}
-            </div>
-        `;
+    if (meta && Array.isArray(meta.retrieved_sources)) {
+        const validSources = meta.retrieved_sources.filter(s => Number(s.score || 0) > 0);
+        if (validSources.length > 0) {
+            citationsHtml = `
+                <div class="citations-box">
+                    <div style="font-weight:700; color:var(--indigo); margin-bottom:2px;">Knowledge Base Citations (${validSources.length}):</div>
+                    ${validSources.map(s => {
+                        const pageLabel = s.page ? ` • Page ${escapeHtml(s.page)}` : "";
+                        const secLabel = s.section ? ` • ${escapeHtml(s.section)}` : "";
+                        const excerpt = s.excerpt || (s.text ? s.text.slice(0, 200) : "");
+                        return `
+                            <div class="citation-item">
+                                <div class="citation-header">
+                                    <span>${escapeHtml(s.source)}${pageLabel}${secLabel}</span>
+                                    <span class="mono" style="color:var(--teal);">Score: ${escapeHtml(s.score)}</span>
+                                </div>
+                                ${excerpt ? `<div class="citation-excerpt">${escapeHtml(excerpt)}</div>` : ""}
+                            </div>
+                        `;
+                    }).join("")}
+                </div>
+            `;
+        }
     }
+
+    const renderedBody = isUser ? escapeHtml(text) : renderSafeMarkdown(text);
 
     row.innerHTML = `
         <div class="avatar ${isUser ? "is-user" : "is-agent"}">${isUser ? "U" : "AI"}</div>
@@ -330,7 +420,7 @@ function appendChatMessage(role, sender, text, meta = null) {
                 <strong>${escapeHtml(sender)}</strong>
                 <div style="display:flex; flex-wrap:wrap; gap:4px;">${pillsHtml}</div>
             </div>
-            <div class="bubble-text">${escapeHtml(text)}</div>
+            <div class="bubble-text">${renderedBody}</div>
             ${metaFactsHtml}
             ${citationsHtml}
         </div>

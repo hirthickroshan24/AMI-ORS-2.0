@@ -1,4 +1,4 @@
-import os
+from app import config
 import pytest
 from app.database import db_manager
 from app.services import ingestion_service
@@ -7,6 +7,11 @@ from app.services import ingestion_service
 @pytest.fixture(autouse=True)
 def isolated_test_environment(tmp_path, monkeypatch):
     """Isolates SQLite DB, KB uploads, and forces safe mock defaults during pytest."""
+    monkeypatch.setattr(config, "load_dotenv", lambda *args, **kwargs: None)
+    monkeypatch.setenv("LLM_PROVIDER", "gemini")
+    monkeypatch.setenv("GEMINI_API_KEY", "")
+    monkeypatch.setenv("GOOGLE_DRIVE_FOLDER_ID", "")
+    monkeypatch.setenv("MAX_AGENT_STEPS", "6")
     test_db = tmp_path / "test_ami_ors.db"
     monkeypatch.setattr(db_manager, "_override_path", test_db)
     monkeypatch.setattr(db_manager, "_initialized_path", None)

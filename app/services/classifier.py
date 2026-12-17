@@ -17,6 +17,7 @@ Follow the official corporate inquiry automation policy rules:
 
 2. DECISION ORDER PRECEDENCE:
 Complaint > Billing > Sales > Support > Other.
+NOTE: Classify as Complaint ONLY when dissatisfaction, poor service, damaged product, repeated failure, or escalation demand is expressed. A factual login/technical issue combined with a duplicate charge without complaint language is Support + Billing.
 
 3. MULTIPLE-INTENT RULE:
 Identify primary category and any relevant secondary_category.
@@ -51,19 +52,29 @@ class EnquiryClassifier:
 
         is_complaint = any(
             k in p_lower
-            for k in ["complaint", "angry", "terrible", "worst", "unacceptable", "sue", "legal", "damaged", "disappointed", "manager", "cancel"]
+            for k in [
+                "complaint", "angry", "terrible", "worst", "unacceptable",
+                "sue", "legal", "damaged", "disappointed", "unhappy", "manager",
+                "failing all", "ignored",
+            ]
         )
         is_billing = any(
-            k in p_lower for k in ["invoice", "refund", "charge", "billing", "receipt", "payment", "tax"]
+            k in p_lower
+            for k in [
+                "invoice", "refund", "charge", "charged", "billing",
+                "receipt", "payment", "tax", "double charge", "charged twice",
+            ]
         )
         is_sales = any(
-            k in p_lower for k in ["buy", "purchase", "pricing", "price", "cost", "enterprise", "quote", "demo", "sales", "license", "upgrade"]
+            k in p_lower
+            for k in ["buy", "purchase", "pricing", "price", "cost", "enterprise", "quote", "demo", "sales", "license", "upgrade"]
         )
         is_support = any(
-            k in p_lower for k in ["help", "bug", "error", "broken", "issue", "support", "not working", "login", "timeout", "fix", "port"]
+            k in p_lower
+            for k in ["help", "bug", "error", "broken", "issue", "support", "not working", "login", "log in", "log into", "timeout", "fix", "port"]
         )
 
-        # Precedence: Complaint > Billing > Sales > Support > Other
+        # Precedence: Complaint > Support+Billing (factual dual issue) / Billing > Sales > Support > Other
         if is_complaint:
             cat = CategoryEnum.COMPLAINT
             prio = PriorityEnum.URGENT if any(k in p_lower for k in ["sue", "legal", "manager", "immediately"]) else PriorityEnum.HIGH
@@ -71,11 +82,13 @@ class EnquiryClassifier:
                 secondary = CategoryEnum.BILLING.value
             elif is_support:
                 secondary = CategoryEnum.SUPPORT.value
+        elif is_support and is_billing:
+            cat = CategoryEnum.SUPPORT
+            secondary = CategoryEnum.BILLING.value
+            prio = PriorityEnum.MEDIUM
         elif is_billing:
             cat = CategoryEnum.BILLING
             prio = PriorityEnum.MEDIUM
-            if is_support:
-                secondary = CategoryEnum.SUPPORT.value
         elif is_sales:
             cat = CategoryEnum.SALES
             prio = PriorityEnum.HIGH
@@ -95,7 +108,7 @@ class EnquiryClassifier:
             secondary_category=secondary,
             confidence=0.85,
             summary=message.strip()[:80],
-            reasoning=f"Policy precedence heuristic matched {cat.value}" + (f" (secondary: {secondary})" if secondary else ""),
+            reasoning=f"Policy classification matched {cat.value}" + (f" + {secondary}" if secondary else ""),
             sentiment=SentimentEnum.NEGATIVE if cat == CategoryEnum.COMPLAINT else SentimentEnum.POSITIVE if cat == CategoryEnum.SALES else SentimentEnum.NEUTRAL,
             priority=prio,
             human_escalation_required=escalation,
@@ -118,6 +131,7 @@ class EnquiryClassifier:
                 res = self.heuristic_classify(message)
                 res.reasoning = f"[OFFLINE MOCK] {res.reasoning}"
                 return res
+
             cleaned = completion["text"].strip()
             if cleaned.startswith("```json"):
                 cleaned = cleaned[7:]
