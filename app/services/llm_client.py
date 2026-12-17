@@ -13,6 +13,24 @@ class LLMClient:
 
     def __init__(self):
         self.settings = get_settings()
+        self._cached_key_fingerprint: Optional[str] = None
+        self._cached_connected: Optional[bool] = None
+        self._cached_message: str = "Not verified yet"
+
+    def _fingerprint(self) -> str:
+        s = get_settings()
+        raw = f"{s.OFFLINE_MOCK_MODE}|{s.GEMINI_MODEL}|{s.GEMINI_API_KEY or ''}"
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+
+    def invalidate_status_cache(self):
+        self._cached_key_fingerprint = None
+        self._cached_connected = None
+        self._cached_message = "Configuration updated; pending verification"
+
+    def record_runtime_status(self, connected: bool, message: str):
+        self._cached_key_fingerprint = self._fingerprint()
+        self._cached_connected = connected
+        self._cached_message = message
 
     def is_live_gemini_available(self) -> bool:
         self.settings = get_settings()
@@ -21,6 +39,45 @@ class LLMClient:
         if (self.settings.LLM_PROVIDER or "gemini").lower() != "gemini":
             return False
         return bool(self.settings.GEMINI_API_KEY and self.settings.GEMINI_API_KEY.strip())
+
+    def get_verified_status(self, force_check: bool = False) -> Dict[str, Any]:
+        """Returns accurate Gemini connectivity status, probing once per config change if key is present."""
+        self.settings = get_settings()
+        model_name = self.settings.GEMINI_MODEL or "gemini-2.5-flash"
+
+        if self.settings.OFFLINE_MOCK_MODE:
+            return {
+                "connected": False,
+                "mode": "offline_mock",
+                "model": model_name,
+                "message": "Offline Mock Mode enabled in settings",
+            }
+
+        if not self.settings.GEMINI_API_KEY or not self.settings.GEMINI_API_KEY.strip():
+            return {
+                "connected": False,
+                "mode": "not_configured",
+                "model": model_name,
+                "message": "GEMINI_API_KEY not configured (using Offline Mock)",
+            }
+
+        fp = self._fingerprint()
+        if not force_check and self._cached_key_fingerprint == fp and self._cached_connected is not None:
+            return {
+                "connected": self._cached_connected,
+                "mode": "gemini_live" if self._cached_connected else "gemini_error",
+                "model": model_name,
+                "message": self._cached_message,
+            }
+
+        res = self.test_connection()
+        self.record_runtime_status(res["connected"], res["message"])
+        return {
+            "connected": res["connected"],
+            "mode": "gemini_live" if res["connected"] else "gemini_error",
+            "model": model_name,
+            "message": res["message"],
+        }
 
     def get_genai_client(self):
         from google import genai
@@ -35,10 +92,6 @@ class LLMClient:
         system_prompt: str = "You are a helpful assistant.",
         temperature: float = 0.3,
     ) -> Dict[str, Any]:
-        """
-        Generates text via Google Gemini (`google-genai`) or returns an explicitly labeled mock response.
-        Returns: {"text": str, "is_mock": bool, "model": str, "error": Optional[str]}
-        """
         self.settings = get_settings()
         model_name = self.settings.GEMINI_MODEL or "gemini-2.5-flash"
 
@@ -57,6 +110,7 @@ class LLMClient:
                 )
                 text = (response.text or "").strip()
                 if text:
+                    self.record_runtime_status(True, f"Connected to {model_name}")
                     return {
                         "text": text,
                         "is_mock": False,
@@ -64,12 +118,14 @@ class LLMClient:
                         "error": None,
                     }
             except Exception as e:
-                logger.warning(f"Gemini completion error on '{model_name}': {e}")
+                err_msg = f"{type(e).__name__}: {str(e)[:180]}"
+                logger.warning(f"Gemini completion error on '{model_name}': {err_msg}")
+                self.record_runtime_status(False, err_msg)
                 return {
                     "text": self._offline_mock_completion(prompt, system_prompt),
                     "is_mock": True,
                     "model": "offline-mock",
-                    "error": str(e),
+                    "error": err_msg,
                 }
 
         return {
@@ -80,7 +136,6 @@ class LLMClient:
         }
 
     def get_embedding(self, text: str, dimension: int = 1024) -> List[float]:
-        """Generates dense text embeddings via `google-genai` or falls back to a normalized local vector."""
         self.settings = get_settings()
         emb_model = self.settings.EMBEDDING_MODEL or "gemini-embedding-001"
 
@@ -125,22 +180,25 @@ class LLMClient:
                 contents="Reply with OK",
                 config=types.GenerateContentConfig(max_output_tokens=8, temperature=0.0),
             )
+            msg = f"Connected to Gemini model '{model_name}' successfully."
+            self.record_runtime_status(True, msg)
             return {
                 "service": "Google Gemini (google-genai)",
                 "connected": True,
-                "message": f"Connected to Gemini model '{model_name}' successfully.",
+                "message": msg,
                 "details": {"model": model_name, "sample": (res.text or "").strip()[:30]},
             }
         except Exception as e:
+            msg = f"Gemini API handshake failed: {type(e).__name__}: {str(e)[:180]}"
+            self.record_runtime_status(False, msg)
             return {
                 "service": "Google Gemini (google-genai)",
                 "connected": False,
-                "message": f"Gemini API handshake failed: {type(e).__name__}: {str(e)[:180]}",
+                "message": msg,
             }
 
     @staticmethod
     def _deterministic_fallback_embedding(text: str, dimension: int = 1024) -> List[float]:
-        """Produces a unit-normalized deterministic vector of exact dimension for offline fallback."""
         h = hashlib.sha256(text.encode("utf-8")).digest()
         base_vals = [((b / 255.0) * 2.0 - 1.0) for b in h]
         repeat_count = (dimension // len(base_vals)) + 1
@@ -150,32 +208,6 @@ class LLMClient:
 
     @staticmethod
     def _offline_mock_completion(prompt: str, system_prompt: str) -> str:
-        if "classify" in system_prompt.lower() or "policy" in system_prompt.lower():
-            p_lower = prompt.lower()
-            if any(k in p_lower for k in ["sue", "legal", "unacceptable", "terrible", "complaint", "angry", "damaged", "manager"]):
-                cat, prio = "Complaint", "High"
-            elif any(k in p_lower for k in ["invoice", "receipt", "billing", "charge", "payment", "refund", "tax"]):
-                cat, prio = "Billing", "Medium"
-            elif any(k in p_lower for k in ["buy", "purchase", "price", "pricing", "quote", "sales", "demo", "license", "enterprise"]):
-                cat, prio = "Sales", "High"
-            elif any(k in p_lower for k in ["broken", "error", "bug", "crash", "issue", "help", "how to", "install", "login", "timeout"]):
-                cat, prio = "Support", "Medium"
-            else:
-                cat, prio = "Other", "Low"
-
-            return json.dumps(
-                {
-                    "category": cat,
-                    "secondary_category": None,
-                    "confidence": 0.85,
-                    "summary": prompt[:80],
-                    "reasoning": f"[OFFLINE MOCK] Keyword policy match for {cat}.",
-                    "sentiment": "Negative" if cat == "Complaint" else "Positive" if cat == "Sales" else "Neutral",
-                    "priority": prio,
-                    "human_escalation_required": (cat == "Complaint"),
-                }
-            )
-
         return (
             "[OFFLINE MOCK RESPONSE] Thank you for contacting Customer Support. "
             "Your inquiry has been logged in simulated mode and routed according to our policy."

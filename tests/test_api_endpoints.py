@@ -9,6 +9,19 @@ def test_homepage_and_health():
     res = client.get("/")
     assert res.status_code == 200
     assert "AMI-ORS 2.0" in res.text
+    assert "cdn.tailwindcss.com" not in res.text
+    assert "cdnjs.cloudflare.com" not in res.text
+
+    css_res = client.get("/static/css/style.css")
+    assert css_res.status_code == 200
+    assert ".tab-panel.active" in css_res.text
+
+    js_res = client.get("/static/js/app.js")
+    assert js_res.status_code == 200
+    assert "switchTab" in js_res.text
+
+    fav_res = client.get("/favicon.ico")
+    assert fav_res.status_code == 200
 
     health = client.get("/api/health")
     assert health.status_code == 200
@@ -16,6 +29,8 @@ def test_homepage_and_health():
     assert data["status"] == "ok"
     assert data["database"] == "sqlite"
     assert data["email_mode"] == "mock"
+    assert "gemini_connected" in data
+    assert "gemini_model" in data
 
 
 def test_chat_escalation_and_trace_endpoints():

@@ -1,4 +1,4 @@
-// AMI-ORS 2.0 - Client JS (XSS-safe DOM rendering + Agent Execution Timeline + Escalation Queue)
+// AMI-ORS 2.0 — Self-Contained SaaS Frontend Controller (XSS-Safe, Zero CDN Dependencies)
 
 const sessionId = "session-" + Math.random().toString(36).substring(2, 9);
 const nodesList = [
@@ -6,9 +6,31 @@ const nodesList = [
     "email_notification", "route_by_category", "generate_reply", "chat_reply"
 ];
 
+const TAB_META = {
+    chat: {
+        title: "Live AI Agent",
+        subtitle: "Gemini dynamic tool-calling support orchestrator"
+    },
+    escalations: {
+        title: "Escalation Queue",
+        subtitle: "Human-in-the-loop review, acknowledgement, and resolution"
+    },
+    enquiries: {
+        title: "Stored Enquiries",
+        subtitle: "Persistent SQLite ticket ledger and execution trace audit"
+    },
+    knowledge: {
+        title: "Knowledge Base",
+        subtitle: "PDF & text document extraction, chunking, and RAG indexing"
+    },
+    settings: {
+        title: "Settings & Connections",
+        subtitle: "Configure Google Gemini, offline mock mode, Pinecone, and email safety"
+    }
+};
+
 function escapeHtml(value) {
-    const str = String(value ?? "");
-    return str
+    return String(value ?? "")
         .replace(/&/g, "&amp;")
         .replace(/</g, "&lt;")
         .replace(/>/g, "&gt;")
@@ -17,30 +39,57 @@ function escapeHtml(value) {
 }
 
 document.addEventListener("DOMContentLoaded", () => {
-    refreshHealthBanner();
+    refreshHealthBanner(false);
     refreshEscalationBadge();
+    document.addEventListener("keydown", (e) => {
+        if (e.key === "Escape") closeTraceModal();
+    });
 });
 
-async function refreshHealthBanner() {
+function toggleSidebar() {
+    document.getElementById("sidebar").classList.toggle("open");
+}
+
+async function refreshHealthBanner(forceVerify = false) {
+    const modePill = document.getElementById("header-mode-pill");
+    const modeText = document.getElementById("header-mode-text");
+    const emailPill = document.getElementById("header-email-pill");
+    const sidebarModel = document.getElementById("sidebar-model");
+    const sidebarEmail = document.getElementById("sidebar-email-mode");
+
     try {
-        const res = await fetch("/api/health");
+        const res = await fetch(forceVerify ? "/api/health?verify=true" : "/api/health");
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const h = await res.json();
-        const modePill = document.getElementById("header-mode-pill");
-        const emailPill = document.getElementById("header-email-pill");
-        if (h.live_gemini_configured && !h.offline_mock_mode) {
-            modePill.textContent = `Gemini Live (${h.gemini_model})`;
-            modePill.className = "px-2 py-0.5 rounded-full text-[10px] font-semibold bg-emerald-500/20 text-emerald-300 border border-emerald-500/30";
+
+        const modelName = h.gemini_model || "gemini-2.5-flash";
+        if (sidebarModel) sidebarModel.textContent = modelName;
+        if (sidebarEmail) sidebarEmail.textContent = (h.email_mode || "mock").toUpperCase();
+        if (emailPill) emailPill.textContent = `Email: ${(h.email_mode || "mock").toUpperCase()}`;
+
+        if (h.gemini_connected && !h.offline_mock_mode) {
+            modePill.className = "status-pill is-live";
+            modeText.textContent = `Gemini Live • ${modelName}`;
+            modePill.title = h.gemini_status_message || "Connected to Google Gemini";
         } else {
-            modePill.textContent = "Offline Mock Simulation";
-            modePill.className = "px-2 py-0.5 rounded-full text-[10px] font-semibold bg-amber-500/20 text-amber-300 border border-amber-500/30";
+            modePill.className = "status-pill is-mock";
+            const reasonTag = h.gemini_mode === "gemini_error" ? "API Unavailable" : "Offline Mock";
+            modeText.textContent = `${reasonTag} • ${modelName}`;
+            modePill.title = h.gemini_status_message || "Running in Offline Mock Simulation mode";
         }
-        emailPill.textContent = `Email: ${(h.email_mode || "mock").toUpperCase()}`;
-    } catch (_) {}
+    } catch (err) {
+        if (modePill && modeText) {
+            modePill.className = "status-pill is-mock";
+            modeText.textContent = "Status Check Failed";
+            modePill.title = err.message;
+        }
+    }
 }
 
 async function refreshEscalationBadge() {
     try {
         const res = await fetch("/api/escalations?status=Pending%20Review");
+        if (!res.ok) return;
         const list = await res.json();
         const badge = document.getElementById("escalation-count-badge");
         if (badge) badge.textContent = Array.isArray(list) ? String(list.length) : "0";
@@ -48,24 +97,22 @@ async function refreshEscalationBadge() {
 }
 
 function switchTab(tabId) {
-    const views = ["chat", "escalations", "enquiries", "knowledge"];
-    views.forEach(v => {
-        document.getElementById("view-" + v).classList.add("hidden");
-        const btn = document.getElementById("tab-btn-" + v);
-        if (btn) {
-            btn.className = "px-3 py-1.5 rounded-lg text-xs sm:text-sm font-medium text-slate-300 hover:bg-slate-800 transition flex items-center gap-1.5";
-        }
+    Object.keys(TAB_META).forEach(id => {
+        const panel = document.getElementById("view-" + id);
+        const btn = document.getElementById("tab-btn-" + id);
+        if (panel) panel.classList.toggle("active", id === tabId);
+        if (btn) btn.classList.toggle("active", id === tabId);
     });
 
-    document.getElementById("view-" + tabId).classList.remove("hidden");
-    const activeBtn = document.getElementById("tab-btn-" + tabId);
-    if (activeBtn) {
-        activeBtn.className = "px-3 py-1.5 rounded-lg text-xs sm:text-sm font-medium bg-blue-600 text-white shadow-sm transition flex items-center gap-1.5";
-    }
+    const meta = TAB_META[tabId] || TAB_META.chat;
+    document.getElementById("topbar-heading").textContent = meta.title;
+    document.getElementById("topbar-subheading").textContent = meta.subtitle;
+    document.getElementById("sidebar").classList.remove("open");
 
     if (tabId === "escalations") loadEscalations();
     if (tabId === "enquiries") loadEnquiries();
     if (tabId === "knowledge") loadKBFiles();
+    if (tabId === "settings") loadSettingsIntoForm();
 }
 
 function setSamplePrompt(type) {
@@ -86,10 +133,7 @@ function resetPipelineNodes() {
         const el = document.getElementById("node-" + id);
         const badge = document.getElementById("badge-" + id);
         if (el) el.className = "workflow-node";
-        if (badge) {
-            badge.textContent = "WAITING";
-            badge.className = "node-badge";
-        }
+        if (badge) badge.textContent = "WAITING";
     });
 }
 
@@ -106,9 +150,11 @@ async function handleChatSubmit(e) {
     input.value = "";
 
     resetPipelineNodes();
-    document.getElementById("typing-indicator").classList.remove("hidden");
-    document.getElementById("pipeline-status-text").textContent = "Agent evaluating tools & policy...";
-    document.getElementById("chat-send-btn").disabled = true;
+    const typingEl = document.getElementById("typing-indicator");
+    const sendBtn = document.getElementById("chat-send-btn");
+    typingEl.hidden = false;
+    sendBtn.disabled = true;
+    document.getElementById("pipeline-status-text").textContent = "Agent evaluating tools & corporate policy...";
     document.getElementById("node-trigger_chat").classList.add("node-running");
     document.getElementById("badge-trigger_chat").textContent = "RUNNING";
 
@@ -125,13 +171,11 @@ async function handleChatSubmit(e) {
         });
 
         if (!response.ok) {
-            let errMsg = "Error processing chat";
+            let errMsg = `HTTP ${response.status}`;
             try {
                 const err = await response.json();
-                errMsg = err.detail || err.message || JSON.stringify(err);
-            } catch (_) {
-                errMsg = await response.text();
-            }
+                errMsg = err.detail || err.message || errMsg;
+            } catch (_) {}
             throw new Error(errMsg);
         }
 
@@ -141,18 +185,24 @@ async function handleChatSubmit(e) {
 
         document.getElementById("trace-enquiry-id").textContent = data.enquiry_id;
         const totalMs = (data.agent_steps || []).reduce((a, c) => a + (c.duration_ms || 0), 0).toFixed(0);
-        const modeTag = data.is_mock ? "OFFLINE MOCK" : "GEMINI AGENT";
+        const modeTag = data.is_mock ? "OFFLINE MOCK" : "GEMINI LIVE";
         document.getElementById("pipeline-status-text").textContent =
             `${modeTag} • ${data.agent_steps.length} steps in ${totalMs}ms • Routed: ${data.routed_to}`;
 
-        appendChatMessage("assistant", data.is_mock ? "Support Agent (Mock Simulation)" : "Gemini Support Agent", data.reply, data);
+        appendChatMessage(
+            "assistant",
+            data.is_mock ? "Support Agent (Offline Mock)" : "Gemini Support Agent",
+            data.reply,
+            data
+        );
         refreshEscalationBadge();
+        refreshHealthBanner(false);
     } catch (err) {
-        appendChatMessage("assistant", "System", `Error: ${err.message}`);
-        document.getElementById("pipeline-status-text").textContent = "Workflow error";
+        appendChatMessage("assistant", "System Error", `Unable to process request: ${err.message}`);
+        document.getElementById("pipeline-status-text").textContent = "Request failed";
     } finally {
-        document.getElementById("typing-indicator").classList.add("hidden");
-        document.getElementById("chat-send-btn").disabled = false;
+        typingEl.hidden = true;
+        sendBtn.disabled = false;
     }
 }
 
@@ -161,68 +211,61 @@ function updatePipelineNodes(traces) {
         const nodeEl = document.getElementById("node-" + trace.node_id);
         const badgeEl = document.getElementById("badge-" + trace.node_id);
         if (nodeEl) {
-            nodeEl.classList.remove("node-running");
+            nodeEl.className = "workflow-node";
             if (trace.status === "success") nodeEl.classList.add("node-success");
             else if (trace.status === "warning" || trace.status === "mock") nodeEl.classList.add("node-warning");
-            else if (trace.status === "skipped") nodeEl.classList.add("opacity-60");
+            else if (trace.status === "skipped") nodeEl.classList.add("node-skipped");
             else nodeEl.classList.add("node-failed");
         }
         if (badgeEl) {
-            badgeEl.textContent = trace.status === "skipped" ? "SKIPPED" : trace.status === "mock" ? "MOCK" : `${Math.round(trace.duration_ms)}ms`;
+            badgeEl.textContent = trace.status === "skipped" ? "SKIPPED"
+                : trace.status === "mock" ? "MOCK"
+                : `${Math.round(trace.duration_ms || 0)}ms`;
         }
     });
 }
 
 function renderAgentTimeline(steps, isMock) {
-    const container = document.getElementById("trace-container");
-    container.innerHTML = renderStepsHtml(steps, isMock);
+    document.getElementById("trace-container").innerHTML = renderStepsHtml(steps, isMock);
 }
 
 function renderStepsHtml(steps, isMock) {
     if (!steps || steps.length === 0) {
-        return `<div class="text-slate-500 italic p-4 text-center">No agent tool executions recorded.</div>`;
+        return `<div class="empty-box">No tool executions recorded for this interaction.</div>`;
     }
+
     const banner = isMock
-        ? `<div class="p-2.5 rounded-lg bg-amber-500/15 border border-amber-500/30 text-amber-300 text-[11px] flex items-center gap-2">
-                <i class="fa-solid fa-flask"></i>
-                <span><strong>Offline Mock Simulation:</strong> Simulated agent execution (live Gemini API unavailable or mock mode enabled).</span>
-           </div>`
-        : `<div class="p-2.5 rounded-lg bg-emerald-500/15 border border-emerald-500/30 text-emerald-300 text-[11px] flex items-center gap-2">
-                <i class="fa-solid fa-microchip"></i>
-                <span><strong>Live Gemini Agent:</strong> Dynamic tool selection executed via <code>google-genai</code>.</span>
-           </div>`;
+        ? `<div class="mode-banner is-mock"><strong>Offline Mock Simulation:</strong> Executed deterministic local simulation because live Gemini API is unavailable or mock mode is enabled.</div>`
+        : `<div class="mode-banner is-live"><strong>Live Gemini Agent:</strong> Tools were selected dynamically via the <code>google-genai</code> SDK.</div>`;
 
     const cards = steps.map(step => {
-        const statusColor =
-            step.status === "success" ? "text-emerald-400 border-emerald-500/30 bg-emerald-500/10"
-            : step.status === "mock" ? "text-amber-300 border-amber-500/30 bg-amber-500/10"
-            : step.status === "warning" ? "text-amber-400 border-amber-500/30 bg-amber-500/10"
-            : "text-rose-400 border-rose-500/30 bg-rose-500/10";
+        const statusClass =
+            step.status === "success" ? "pill-teal"
+            : step.status === "mock" || step.status === "warning" ? "pill-mock"
+            : "pill-complaint";
 
         return `
-            <div class="bg-slate-950/90 border border-slate-800 rounded-xl p-3 space-y-2">
-                <div class="flex items-center justify-between gap-2">
-                    <div class="flex items-center gap-2">
-                        <span class="px-1.5 py-0.5 rounded bg-slate-800 text-slate-300 font-mono text-[10px]">#${escapeHtml(step.step_index)}</span>
-                        <span class="font-semibold text-cyan-300 font-mono">${escapeHtml(step.tool_name)}</span>
+            <div class="step-card">
+                <div class="step-header">
+                    <div class="step-tool">
+                        <span class="step-num">#${escapeHtml(step.step_index)}</span>
+                        <span>${escapeHtml(step.tool_name)}</span>
                     </div>
-                    <div class="flex items-center gap-2">
-                        <span class="px-2 py-0.5 rounded-full text-[10px] font-semibold border ${statusColor}">${escapeHtml(step.status.toUpperCase())}</span>
-                        <span class="text-[10px] text-slate-500 font-mono">${Number(step.duration_ms || 0).toFixed(1)}ms</span>
+                    <div style="display:flex; align-items:center; gap:6px;">
+                        <span class="pill ${statusClass}">${escapeHtml(String(step.status).toUpperCase())}</span>
+                        <span class="mono" style="font-size:11px; color:var(--text-muted);">${Number(step.duration_ms || 0).toFixed(1)}ms</span>
                     </div>
                 </div>
-                <p class="text-slate-200 text-[11px] leading-snug">${escapeHtml(step.decision_summary)}</p>
-                <details class="text-[10px] text-slate-400">
-                    <summary class="cursor-pointer hover:text-slate-200 select-none">Inspect tool inputs &amp; sanitized output</summary>
-                    <div class="mt-1.5 space-y-1.5">
-                        <div>
-                            <div class="text-slate-500 uppercase font-semibold mb-0.5">Inputs</div>
-                            <pre class="bg-slate-900 p-2 rounded border border-slate-800 overflow-x-auto text-slate-300">${escapeHtml(JSON.stringify(step.tool_args, null, 2))}</pre>
-                        </div>
-                        <div>
-                            <div class="text-slate-500 uppercase font-semibold mb-0.5">Sanitized Output</div>
-                            <pre class="bg-slate-900 p-2 rounded border border-slate-800 overflow-x-auto text-slate-300">${escapeHtml(JSON.stringify(step.tool_output, null, 2))}</pre>
-                        </div>
+                <p class="step-summary">${escapeHtml(step.decision_summary)}</p>
+                <details class="step-details">
+                    <summary>Inspect tool inputs &amp; sanitized output</summary>
+                    <div style="margin-top:6px;">
+                        <div style="font-size:10.5px; font-weight:700; color:var(--text-muted); text-transform:uppercase;">Inputs</div>
+                        <pre class="step-pre">${escapeHtml(JSON.stringify(step.tool_args, null, 2))}</pre>
+                    </div>
+                    <div style="margin-top:6px;">
+                        <div style="font-size:10.5px; font-weight:700; color:var(--text-muted); text-transform:uppercase;">Sanitized Output</div>
+                        <pre class="step-pre">${escapeHtml(JSON.stringify(step.tool_output, null, 2))}</pre>
                     </div>
                 </details>
             </div>
@@ -232,109 +275,117 @@ function renderStepsHtml(steps, isMock) {
     return banner + cards;
 }
 
+function getCategoryPillClass(cat) {
+    if (cat === "Sales") return "pill-sales";
+    if (cat === "Support") return "pill-support";
+    if (cat === "Billing") return "pill-billing";
+    if (cat === "Complaint") return "pill-complaint";
+    return "pill-other";
+}
+
 function appendChatMessage(role, sender, text, meta = null) {
     const messages = document.getElementById("chat-messages");
     const isUser = role === "user";
 
-    const bubble = document.createElement("div");
-    bubble.className = `flex items-start space-x-3 ${isUser ? "flex-row-reverse space-x-reverse" : ""}`;
+    const row = document.createElement("div");
+    row.className = `chat-row ${isUser ? "is-user" : ""}`;
 
     let pillsHtml = "";
+    let metaFactsHtml = "";
+    let citationsHtml = "";
+
     if (meta && meta.category) {
-        let color = "bg-slate-700 text-slate-300";
-        if (meta.category === "Sales") color = "bg-emerald-500/20 text-emerald-300 border border-emerald-500/30";
-        if (meta.category === "Support") color = "bg-sky-500/20 text-sky-300 border border-sky-500/30";
-        if (meta.category === "Billing") color = "bg-amber-500/20 text-amber-300 border border-amber-500/30";
-        if (meta.category === "Complaint") color = "bg-rose-500/20 text-rose-300 border border-rose-500/30";
-        pillsHtml += `<span class="px-2 py-0.5 rounded-full text-[10px] font-semibold ${color}">${escapeHtml(meta.category)}</span>`;
+        pillsHtml += `<span class="pill ${getCategoryPillClass(meta.category)}">${escapeHtml(meta.category)}</span>`;
         if (meta.secondary_category) {
-            pillsHtml += `<span class="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-purple-500/20 text-purple-300 border border-purple-500/30">+${escapeHtml(meta.secondary_category)}</span>`;
+            pillsHtml += `<span class="pill pill-indigo">+${escapeHtml(meta.secondary_category)}</span>`;
         }
         if (meta.human_escalation_required) {
-            pillsHtml += `<span class="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-rose-600/30 text-rose-200 border border-rose-500/50">HITL Escalated</span>`;
+            pillsHtml += `<span class="pill pill-complaint">HITL Escalated</span>`;
         }
-        if (meta.is_mock) {
-            pillsHtml += `<span class="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-amber-500/20 text-amber-300 border border-amber-500/30">Mock</span>`;
-        }
-    }
+        pillsHtml += meta.is_mock
+            ? `<span class="pill pill-mock">Mock Simulation</span>`
+            : `<span class="pill pill-teal">Gemini Live</span>`;
 
-    let citationsHtml = "";
-    if (meta && meta.retrieved_sources && meta.retrieved_sources.length > 0) {
-        citationsHtml = `
-            <div class="mt-2.5 pt-2 border-t border-slate-700/70 text-[11px] text-slate-400">
-                <div class="font-semibold text-cyan-400 mb-1"><i class="fa-solid fa-book-open mr-1"></i>Knowledge Base Citations:</div>
-                <div class="space-y-1">
-                    ${meta.retrieved_sources.map(s => `<div class="bg-slate-950/70 p-1.5 rounded border border-slate-800 font-mono text-[10px]">${escapeHtml(s.source)} (score: ${escapeHtml(s.score)})</div>`).join("")}
-                </div>
+        metaFactsHtml = `
+            <div class="meta-facts">
+                <div><strong>Ticket:</strong> <span class="mono">${escapeHtml(meta.enquiry_id)}</span> • <strong>Priority:</strong> ${escapeHtml(meta.priority)} • <strong>Sentiment:</strong> ${escapeHtml(meta.sentiment)}</div>
+                <div><strong>Routed Department(s):</strong> ${escapeHtml(meta.routed_to)}</div>
             </div>
         `;
     }
 
-    bubble.innerHTML = `
-        <div class="w-8 h-8 rounded-full ${isUser ? "bg-blue-600 text-white" : "bg-indigo-600/30 border border-indigo-500/40 text-indigo-300"} flex items-center justify-center text-xs shrink-0 font-bold">
-            ${isUser ? '<i class="fa-solid fa-user"></i>' : '<i class="fa-solid fa-robot"></i>'}
-        </div>
-        <div class="${isUser ? "bg-blue-600 text-white rounded-tr-none" : "bg-slate-800/80 border border-slate-700/70 text-slate-200 rounded-tl-none"} rounded-2xl p-3.5 max-w-[85%] text-sm shadow-md">
-            <div class="flex flex-wrap items-center justify-between gap-2 text-xs mb-1.5 opacity-90">
-                <span class="font-semibold">${escapeHtml(sender)}</span>
-                <div class="flex flex-wrap gap-1">${pillsHtml}</div>
+    if (meta && Array.isArray(meta.retrieved_sources) && meta.retrieved_sources.length > 0) {
+        citationsHtml = `
+            <div class="citations-box">
+                <div style="font-weight:700; color:var(--indigo); margin-bottom:4px;">Knowledge Base Citations:</div>
+                ${meta.retrieved_sources.map(s => `<div class="mono">${escapeHtml(s.source)} (score: ${escapeHtml(s.score)})</div>`).join("")}
             </div>
-            <div class="whitespace-pre-wrap leading-relaxed">${escapeHtml(text)}</div>
+        `;
+    }
+
+    row.innerHTML = `
+        <div class="avatar ${isUser ? "is-user" : "is-agent"}">${isUser ? "U" : "AI"}</div>
+        <div class="bubble ${isUser ? "is-user" : "is-agent"}">
+            <div class="bubble-meta">
+                <strong>${escapeHtml(sender)}</strong>
+                <div style="display:flex; flex-wrap:wrap; gap:4px;">${pillsHtml}</div>
+            </div>
+            <div class="bubble-text">${escapeHtml(text)}</div>
+            ${metaFactsHtml}
             ${citationsHtml}
         </div>
     `;
 
-    messages.appendChild(bubble);
+    messages.appendChild(row);
     messages.scrollTop = messages.scrollHeight;
 }
 
 async function loadEscalations() {
     const container = document.getElementById("escalations-list");
     const statusFilter = document.getElementById("escalation-filter-status").value;
-    container.innerHTML = `<div class="text-slate-500 text-xs text-center p-6">Loading escalations...</div>`;
+    container.innerHTML = `<div class="empty-box"><span class="spinner"></span> Loading escalation queue...</div>`;
 
     try {
         const url = statusFilter ? `/api/escalations?status=${encodeURIComponent(statusFilter)}` : "/api/escalations";
         const res = await fetch(url);
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const list = await res.json();
         refreshEscalationBadge();
 
         if (!list || list.length === 0) {
-            container.innerHTML = `<div class="text-slate-500 text-xs text-center p-8 border border-dashed border-slate-800 rounded-xl">No escalated tickets match this filter.</div>`;
+            container.innerHTML = `<div class="empty-box">No escalated tickets found for the selected filter.</div>`;
             return;
         }
 
         container.innerHTML = list.map(esc => {
-            const badgeClass =
-                esc.status === "Resolved" ? "bg-emerald-500/20 text-emerald-300 border-emerald-500/30"
-                : esc.status === "Acknowledged" ? "bg-sky-500/20 text-sky-300 border-sky-500/30"
-                : "bg-rose-500/20 text-rose-300 border-rose-500/30";
+            const badgeClass = esc.status === "Resolved" ? "pill-teal"
+                : esc.status === "Acknowledged" ? "pill-support"
+                : "pill-complaint";
 
             return `
-                <div class="bg-slate-950/80 border border-slate-800 rounded-xl p-4 space-y-2.5 text-xs">
-                    <div class="flex flex-wrap items-center justify-between gap-2">
-                        <div class="flex flex-wrap items-center gap-2">
-                            <span class="font-mono font-bold text-blue-400">${escapeHtml(esc.enquiry_id)}</span>
-                            <span class="px-2 py-0.5 rounded-full border text-[10px] font-semibold ${badgeClass}">${escapeHtml(esc.status)}</span>
-                            <span class="px-2 py-0.5 rounded bg-slate-800 text-slate-300 text-[10px]">${escapeHtml(esc.category)} • ${escapeHtml(esc.priority)}</span>
+                <div class="esc-card">
+                    <div style="display:flex; flex-wrap:wrap; justify-content:space-between; gap:8px;">
+                        <div style="display:flex; flex-wrap:wrap; align-items:center; gap:8px;">
+                            <span class="mono" style="font-weight:700; color:var(--blue);">${escapeHtml(esc.enquiry_id)}</span>
+                            <span class="pill ${badgeClass}">${escapeHtml(esc.status)}</span>
+                            <span class="pill ${getCategoryPillClass(esc.category)}">${escapeHtml(esc.category)} • ${escapeHtml(esc.priority)}</span>
                         </div>
-                        <span class="text-[10px] text-slate-500">${escapeHtml(esc.created_at)}</span>
+                        <span class="mono" style="font-size:11px; color:var(--text-muted);">${escapeHtml(esc.created_at)}</span>
                     </div>
-                    <div class="text-slate-300"><strong>Customer:</strong> ${escapeHtml(esc.user_name)} (${escapeHtml(esc.user_email)})</div>
-                    <div class="text-amber-300"><strong>Escalation Reason:</strong> ${escapeHtml(esc.reason)}</div>
-                    ${esc.raw_message ? `<div class="bg-slate-900 p-2.5 rounded border border-slate-800 text-slate-300">${escapeHtml(esc.raw_message)}</div>` : ""}
-                    <div class="flex flex-wrap items-center gap-2 pt-1">
-                        <input id="notes-${escapeHtml(esc.enquiry_id)}" type="text" value="${escapeHtml(esc.reviewer_notes || "")}" placeholder="Add reviewer notes..."
-                            class="flex-1 min-w-[200px] bg-slate-900 border border-slate-700 rounded-lg px-3 py-1.5 text-xs text-slate-200">
-                        <button onclick="updateEscalationStatus('${escapeHtml(esc.enquiry_id)}', 'Acknowledged')" class="px-3 py-1.5 bg-sky-600/80 hover:bg-sky-600 text-white rounded-lg font-semibold">Acknowledge</button>
-                        <button onclick="updateEscalationStatus('${escapeHtml(esc.enquiry_id)}', 'Resolved')" class="px-3 py-1.5 bg-emerald-600/80 hover:bg-emerald-600 text-white rounded-lg font-semibold">Mark Resolved</button>
-                        <button onclick="viewStoredTrace('${escapeHtml(esc.enquiry_id)}')" class="px-3 py-1.5 bg-slate-800 hover:bg-slate-700 text-slate-200 rounded-lg border border-slate-700">View Trace</button>
+                    <div style="font-size:12.5px;"><strong>Customer:</strong> ${escapeHtml(esc.user_name)} (${escapeHtml(esc.user_email)})</div>
+                    <div style="font-size:12.5px; color:var(--amber);"><strong>Escalation Reason:</strong> ${escapeHtml(esc.reason)}</div>
+                    ${esc.raw_message ? `<div style="padding:8px 10px; background:var(--card-subtle); border:1px solid var(--border-color); border-radius:8px; font-size:12.5px;">${escapeHtml(esc.raw_message)}</div>` : ""}
+                    <div class="esc-actions">
+                        <input id="notes-${escapeHtml(esc.enquiry_id)}" type="text" value="${escapeHtml(esc.reviewer_notes || "")}" placeholder="Reviewer notes..." class="input" style="flex:1; min-width:200px;">
+                        <button type="button" onclick="updateEscalationStatus('${escapeHtml(esc.enquiry_id)}', 'Acknowledged')" class="btn btn-secondary btn-sm">Acknowledge</button>
+                        <button type="button" onclick="updateEscalationStatus('${escapeHtml(esc.enquiry_id)}', 'Resolved')" class="btn btn-teal btn-sm">Mark Resolved</button>
+                        <button type="button" onclick="viewStoredTrace('${escapeHtml(esc.enquiry_id)}')" class="btn btn-secondary btn-sm">View Trace</button>
                     </div>
                 </div>
             `;
         }).join("");
     } catch (err) {
-        container.innerHTML = `<div class="text-rose-400 text-xs p-4">Failed to load escalations: ${escapeHtml(err.message)}</div>`;
+        container.innerHTML = `<div class="alert-banner alert-error">Failed to load escalations: ${escapeHtml(err.message)}</div>`;
     }
 }
 
@@ -347,58 +398,56 @@ async function updateEscalationStatus(enquiryId, status) {
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ status, reviewer_notes: notes })
         });
-        if (!res.ok) throw new Error("Failed to update escalation");
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
         loadEscalations();
     } catch (err) {
-        alert("Error: " + err.message);
+        alert("Failed to update escalation: " + err.message);
     }
 }
 
 async function loadEnquiries() {
     const tbody = document.getElementById("enquiries-tbody");
     const cat = document.getElementById("enquiry-filter-category").value;
-    tbody.innerHTML = `<tr><td colspan="8" class="p-4 text-center text-slate-500">Loading...</td></tr>`;
+    tbody.innerHTML = `<tr><td colspan="8" style="text-align:center; padding:20px; color:var(--text-muted);"><span class="spinner"></span> Loading enquiries...</td></tr>`;
 
     try {
         const url = cat ? `/api/enquiries?category=${encodeURIComponent(cat)}` : "/api/enquiries";
         const res = await fetch(url);
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const list = await res.json();
+
         if (!list || list.length === 0) {
-            tbody.innerHTML = `<tr><td colspan="8" class="p-6 text-center text-slate-500">No enquiries stored yet.</td></tr>`;
+            tbody.innerHTML = `<tr><td colspan="8" style="text-align:center; padding:24px; color:var(--text-muted);">No enquiries stored yet. Send a message in Live AI Agent to create one.</td></tr>`;
             return;
         }
 
         tbody.innerHTML = list.map(e => {
-            let catColor = "bg-slate-800 text-slate-300";
-            if (e.category === "Sales") catColor = "bg-emerald-500/20 text-emerald-300";
-            if (e.category === "Support") catColor = "bg-sky-500/20 text-sky-300";
-            if (e.category === "Billing") catColor = "bg-amber-500/20 text-amber-300";
-            if (e.category === "Complaint") catColor = "bg-rose-500/20 text-rose-300";
-
             const modeBadge = e.execution_mode === "mock_simulation"
-                ? `<span class="px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-300 text-[10px]">Mock</span>`
-                : `<span class="px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300 text-[10px]">Gemini</span>`;
+                ? `<span class="pill pill-mock">Mock</span>`
+                : `<span class="pill pill-teal">Gemini</span>`;
+
+            const secBadge = e.secondary_category
+                ? ` <span class="pill pill-indigo">+${escapeHtml(e.secondary_category)}</span>`
+                : "";
 
             return `
-                <tr class="hover:bg-slate-900/60 transition">
-                    <td class="p-3 font-mono font-bold text-blue-400 whitespace-nowrap">${escapeHtml(e.enquiry_id)}</td>
-                    <td class="p-3">
-                        <div class="font-medium text-slate-100">${escapeHtml(e.user_name)}</div>
-                        <div class="text-[10px] text-slate-400">${escapeHtml(e.user_email)}</div>
+                <tr>
+                    <td class="mono" style="font-weight:700; color:var(--blue); white-space:nowrap;">${escapeHtml(e.enquiry_id)}</td>
+                    <td>
+                        <div style="font-weight:600;">${escapeHtml(e.user_name)}</div>
+                        <div style="font-size:11px; color:var(--text-muted);">${escapeHtml(e.user_email)}</div>
                     </td>
-                    <td class="p-3"><span class="px-2 py-0.5 rounded text-[10px] font-semibold ${catColor}">${escapeHtml(e.category)}</span></td>
-                    <td class="p-3 font-mono">${escapeHtml(e.priority)}</td>
-                    <td class="p-3">${escapeHtml(e.status || "Open")}</td>
-                    <td class="p-3">${modeBadge}</td>
-                    <td class="p-3 max-w-xs truncate text-slate-300" title="${escapeHtml(e.raw_message)}">${escapeHtml(e.raw_message)}</td>
-                    <td class="p-3 whitespace-nowrap">
-                        <button onclick="viewStoredTrace('${escapeHtml(e.enquiry_id)}')" class="px-2 py-1 bg-slate-800 hover:bg-slate-700 rounded text-[11px] text-cyan-300 border border-slate-700">Trace</button>
-                    </td>
+                    <td><span class="pill ${getCategoryPillClass(e.category)}">${escapeHtml(e.category)}</span>${secBadge}</td>
+                    <td class="mono">${escapeHtml(e.priority)}</td>
+                    <td>${escapeHtml(e.status || "Open")}</td>
+                    <td>${modeBadge}</td>
+                    <td class="msg-truncate" title="${escapeHtml(e.raw_message)}">${escapeHtml(e.raw_message)}</td>
+                    <td><button type="button" onclick="viewStoredTrace('${escapeHtml(e.enquiry_id)}')" class="btn btn-secondary btn-sm">Trace</button></td>
                 </tr>
             `;
         }).join("");
     } catch (err) {
-        tbody.innerHTML = `<tr><td colspan="8" class="p-4 text-center text-rose-400">Failed to load enquiries: ${escapeHtml(err.message)}</td></tr>`;
+        tbody.innerHTML = `<tr><td colspan="8" style="padding:16px; color:var(--rose);">Failed to load enquiries: ${escapeHtml(err.message)}</td></tr>`;
     }
 }
 
@@ -406,48 +455,60 @@ async function viewStoredTrace(enquiryId) {
     const modal = document.getElementById("trace-modal");
     const title = document.getElementById("trace-modal-title");
     const body = document.getElementById("trace-modal-body");
-    title.textContent = `Agent Trace — ${enquiryId}`;
-    body.innerHTML = `<div class="text-slate-400">Loading stored trace...</div>`;
-    modal.classList.remove("hidden");
+
+    title.textContent = `Stored Agent Trace — ${enquiryId}`;
+    body.innerHTML = `<div class="empty-box"><span class="spinner"></span> Loading stored agent trace...</div>`;
+    modal.hidden = false;
 
     try {
         const res = await fetch(`/api/enquiries/${encodeURIComponent(enquiryId)}/traces`);
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const data = await res.json();
         const isMock = data.enquiry && data.enquiry.execution_mode === "mock_simulation";
         body.innerHTML = renderStepsHtml(data.agent_steps || [], isMock);
     } catch (err) {
-        body.innerHTML = `<div class="text-rose-400">Error loading trace: ${escapeHtml(err.message)}</div>`;
+        body.innerHTML = `<div class="alert-banner alert-error">Error loading trace: ${escapeHtml(err.message)}</div>`;
     }
 }
 
 function closeTraceModal() {
-    document.getElementById("trace-modal").classList.add("hidden");
+    document.getElementById("trace-modal").hidden = true;
+}
+
+function handleModalBackdropClick(e) {
+    if (e.target && e.target.id === "trace-modal") {
+        closeTraceModal();
+    }
 }
 
 async function loadKBFiles() {
     const container = document.getElementById("kb-files-list");
+    container.innerHTML = `<div class="empty-box"><span class="spinner"></span> Loading KB files...</div>`;
+
     try {
         const res = await fetch("/api/kb/files");
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const files = await res.json();
+
         if (!files || files.length === 0) {
-            container.innerHTML = `<div class="text-slate-500">No files in knowledge base folder yet.</div>`;
+            container.innerHTML = `<div class="empty-box">No knowledge base files found.</div>`;
             return;
         }
         container.innerHTML = files.map(f => `
-            <div class="bg-slate-950 border border-slate-800 rounded-lg p-3 flex items-center justify-between">
-                <div class="truncate font-mono text-slate-200">${escapeHtml(f.name)}</div>
-                <span class="text-[10px] text-slate-400 ml-2 shrink-0">${(f.size_bytes / 1024).toFixed(1)} KB</span>
+            <div class="kb-file-card">
+                <span class="mono" style="font-size:12px; font-weight:600; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${escapeHtml(f.name)}</span>
+                <span class="pill pill-other mono">${(f.size_bytes / 1024).toFixed(1)} KB</span>
             </div>
         `).join("");
     } catch (err) {
-        container.innerHTML = `<div class="text-rose-400">Error loading files: ${escapeHtml(err.message)}</div>`;
+        container.innerHTML = `<div class="alert-banner alert-error">Failed to load files: ${escapeHtml(err.message)}</div>`;
     }
 }
 
 async function uploadKBFile() {
     const fileInput = document.getElementById("kb-file-input");
     if (!fileInput.files || fileInput.files.length === 0) {
-        alert("Please choose a file to upload.");
+        showIngestResult("Please select a file before indexing.", true);
         return;
     }
     const formData = new FormData();
@@ -461,20 +522,20 @@ async function uploadKBFile() {
         const res = await fetch("/api/ingest", { method: "POST", body: formData });
         const data = await res.json();
         if (!res.ok) throw new Error(data.detail || "Ingestion failed");
-        showIngestResult(data);
+        showIngestResult(`${data.file_name} • ${data.chunks_indexed} chunks in ${data.duration_ms}ms — ${data.message}`, false);
         loadKBFiles();
     } catch (e) {
-        alert("Error: " + e.message);
+        showIngestResult(e.message, true);
     } finally {
         btn.disabled = false;
-        btn.innerHTML = `<i class="fa-solid fa-play mr-1.5"></i>Extract, Chunk & Index`;
+        btn.textContent = "Extract, Chunk & Index";
     }
 }
 
 async function ingestGDriveFile() {
     const fileId = document.getElementById("kb-gdrive-input").value.trim();
     if (!fileId) {
-        alert("Please enter a Google Drive File ID.");
+        showIngestResult("Please enter a Google Drive File ID.", true);
         return;
     }
     const formData = new FormData();
@@ -488,49 +549,43 @@ async function ingestGDriveFile() {
         const res = await fetch("/api/ingest", { method: "POST", body: formData });
         const data = await res.json();
         if (!res.ok) throw new Error(data.detail || "Google Drive ingestion failed");
-        showIngestResult(data);
+        showIngestResult(`${data.file_name} • ${data.chunks_indexed} chunks — ${data.message}`, false);
         loadKBFiles();
     } catch (e) {
-        alert("Error: " + e.message);
+        showIngestResult(e.message, true);
     } finally {
         btn.disabled = false;
-        btn.innerHTML = `<i class="fa-solid fa-cloud-arrow-down mr-1.5"></i>Download & Index`;
+        btn.textContent = "Download & Index";
     }
 }
 
-function showIngestResult(data) {
+function showIngestResult(message, isError) {
     const box = document.getElementById("ingestion-result-box");
-    const details = document.getElementById("ingestion-result-details");
-    box.classList.remove("hidden");
-    details.textContent = `File: ${data.file_name} | Chunks: ${data.chunks_indexed} | Duration: ${data.duration_ms}ms — ${data.message}`;
-}
-
-function openSettingsModal() {
-    document.getElementById("settings-modal").classList.remove("hidden");
-    loadSettingsIntoForm();
-}
-
-function closeSettingsModal() {
-    document.getElementById("settings-modal").classList.add("hidden");
+    box.hidden = false;
+    box.className = `alert-banner ${isError ? "alert-error" : "alert-success"}`;
+    box.textContent = message;
 }
 
 async function loadSettingsIntoForm() {
     try {
         const res = await fetch("/api/settings");
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const data = await res.json();
-        if (data.GEMINI_MODEL) document.getElementById("cfg-gemini-model").value = data.GEMINI_MODEL;
+
+        document.getElementById("cfg-gemini-model").value = data.GEMINI_MODEL || "gemini-2.5-flash";
         document.getElementById("cfg-offline-mock").value = data.OFFLINE_MOCK_MODE ? "True" : "False";
-        document.getElementById("cfg-gemini-key-status").textContent = data.GEMINI_API_KEY_SET ? "(Configured)" : "(Not Set)";
-        if (data.PINECONE_INDEX_NAME) document.getElementById("cfg-pinecone-index").value = data.PINECONE_INDEX_NAME;
-        if (data.EMAIL_MODE) document.getElementById("cfg-email-mode").value = data.EMAIL_MODE;
-        if (data.SMTP_USER) document.getElementById("cfg-smtp-user").value = data.SMTP_USER;
-        if (data.SALES_EMAIL) document.getElementById("cfg-sales-email").value = data.SALES_EMAIL;
-        if (data.SUPPORT_EMAIL) document.getElementById("cfg-support-email").value = data.SUPPORT_EMAIL;
-        if (data.COMPLAINT_EMAIL) document.getElementById("cfg-complaint-email").value = data.COMPLAINT_EMAIL;
-        if (data.BILLING_EMAIL) document.getElementById("cfg-billing-email").value = data.BILLING_EMAIL;
-        if (data.GOOGLE_SHEET_ID) document.getElementById("cfg-sheet-id").value = data.GOOGLE_SHEET_ID;
+        document.getElementById("cfg-gemini-key-status").textContent = data.GEMINI_API_KEY_SET ? "(Key Configured)" : "(Not Set)";
+        document.getElementById("cfg-pinecone-key-status").textContent = data.PINECONE_API_KEY_SET ? "(Key Configured)" : "(Not Set)";
+        document.getElementById("cfg-pinecone-index").value = data.PINECONE_INDEX_NAME || "customer-support-kb";
+        document.getElementById("cfg-email-mode").value = data.EMAIL_MODE || "mock";
+        document.getElementById("cfg-smtp-user").value = data.SMTP_USER || "";
+        document.getElementById("cfg-sales-email").value = data.SALES_EMAIL || "";
+        document.getElementById("cfg-support-email").value = data.SUPPORT_EMAIL || "";
+        document.getElementById("cfg-complaint-email").value = data.COMPLAINT_EMAIL || "";
+        document.getElementById("cfg-billing-email").value = data.BILLING_EMAIL || "";
+        document.getElementById("cfg-sheet-id").value = data.GOOGLE_SHEET_ID || "";
     } catch (e) {
-        console.error(e);
+        showSettingsStatus("Failed to load settings: " + e.message, true);
     }
 }
 
@@ -538,16 +593,16 @@ async function saveSettings() {
     const payload = {
         settings: {
             LLM_PROVIDER: "gemini",
-            GEMINI_MODEL: document.getElementById("cfg-gemini-model").value,
+            GEMINI_MODEL: document.getElementById("cfg-gemini-model").value.trim() || "gemini-2.5-flash",
             OFFLINE_MOCK_MODE: document.getElementById("cfg-offline-mock").value,
-            PINECONE_INDEX_NAME: document.getElementById("cfg-pinecone-index").value,
+            PINECONE_INDEX_NAME: document.getElementById("cfg-pinecone-index").value.trim(),
             EMAIL_MODE: document.getElementById("cfg-email-mode").value,
-            SMTP_USER: document.getElementById("cfg-smtp-user").value,
-            SALES_EMAIL: document.getElementById("cfg-sales-email").value,
-            SUPPORT_EMAIL: document.getElementById("cfg-support-email").value,
-            COMPLAINT_EMAIL: document.getElementById("cfg-complaint-email").value,
-            BILLING_EMAIL: document.getElementById("cfg-billing-email").value,
-            GOOGLE_SHEET_ID: document.getElementById("cfg-sheet-id").value
+            SMTP_USER: document.getElementById("cfg-smtp-user").value.trim(),
+            SALES_EMAIL: document.getElementById("cfg-sales-email").value.trim(),
+            SUPPORT_EMAIL: document.getElementById("cfg-support-email").value.trim(),
+            COMPLAINT_EMAIL: document.getElementById("cfg-complaint-email").value.trim(),
+            BILLING_EMAIL: document.getElementById("cfg-billing-email").value.trim(),
+            GOOGLE_SHEET_ID: document.getElementById("cfg-sheet-id").value.trim()
         }
     };
 
@@ -564,17 +619,31 @@ async function saveSettings() {
             body: JSON.stringify(payload)
         });
         const msg = await res.json();
-        if (!res.ok) throw new Error(msg.detail || "Failed to save");
-        const statusEl = document.getElementById("settings-status-msg");
-        statusEl.textContent = msg.message;
-        refreshHealthBanner();
-        setTimeout(() => { statusEl.textContent = ""; closeSettingsModal(); }, 1000);
+        if (!res.ok) throw new Error(msg.detail || "Failed to save settings");
+        showSettingsStatus(msg.message + " Re-verifying status...", false);
+        document.getElementById("cfg-gemini-key").value = "";
+        document.getElementById("cfg-pinecone-key").value = "";
+        await refreshHealthBanner(true);
+        await loadSettingsIntoForm();
     } catch (e) {
-        alert("Failed to save settings: " + e.message);
+        showSettingsStatus("Save failed: " + e.message, true);
     }
 }
 
-async function testConnection(service) {
+function showSettingsStatus(message, isError) {
+    const el = document.getElementById("settings-status-msg");
+    el.hidden = false;
+    el.className = `alert-banner ${isError ? "alert-error" : "alert-success"}`;
+    el.textContent = message;
+}
+
+async function testConnection(service, btnEl) {
+    const banner = document.getElementById("connection-test-banner");
+    const origText = btnEl ? btnEl.textContent : "";
+    if (btnEl) {
+        btnEl.disabled = true;
+        btnEl.textContent = "Testing...";
+    }
     try {
         const res = await fetch("/api/settings/test-connection", {
             method: "POST",
@@ -582,8 +651,19 @@ async function testConnection(service) {
             body: JSON.stringify({ service })
         });
         const data = await res.json();
-        alert(`${data.service}: ${data.connected ? "SUCCESS" : "FAILED"}\n${data.message}`);
+        if (banner) {
+            banner.hidden = false;
+            banner.className = `alert-banner ${data.connected ? "alert-success" : "alert-error"}`;
+            banner.textContent = `${data.service}: ${data.connected ? "SUCCESS" : "FAILED"} — ${data.message}`;
+        }
+        showSettingsStatus(`${data.service}: ${data.message}`, !data.connected);
+        if (service === "llm") refreshHealthBanner(false);
     } catch (e) {
-        alert("Test error: " + e.message);
+        showSettingsStatus("Connection test error: " + e.message, true);
+    } finally {
+        if (btnEl) {
+            btnEl.disabled = false;
+            btnEl.textContent = origText;
+        }
     }
 }

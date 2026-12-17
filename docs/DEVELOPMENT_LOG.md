@@ -69,3 +69,26 @@ This log tracks all architectural decisions, code changes, security fixes, error
   - `POST /api/chat` (Multi-intent complaint + refund + manager request) → `200 OK`, returned `Complaint` + `Billing`, `is_mock: True`, 6 dynamic tool traces (`lookup_customer_history`, `search_knowledge_base`, `create_or_update_ticket`, `route_to_department`, `escalate_to_human`, `policy_guardrail_check`), persisted escalation & trace in SQLite.
 - **Browser UI Check via Chrome DevTools:**
   - Not executed because the `chrome_devtools` MCP server is unavailable in this environment (no Chrome remote debugging session active). Recommended manual visual check in browser at `http://127.0.0.1:8000`.
+
+
+---
+
+## Frontend Diagnosis & Self-Contained SaaS Redesign
+
+### Root Causes Identified
+1. **External CDN Dependency Failure (`cdn.tailwindcss.com` & `cdnjs.cloudflare.com`):** In `app/templates/index.html`, layout, typography, `.hidden` tab/modal hiding, and button styling depended on Tailwind CDN. When the browser failed/blocked external CDNs, `.hidden` did not exist—causing all 4 tabs and both modals to display simultaneously, breaking the grid/pipeline layout, and leaving static `"Loading..."` placeholders visible permanently.
+2. **Inaccurate Header Gemini Status:** `/api/health` previously checked only whether `GEMINI_API_KEY` was non-empty (`is_live_gemini_available()`), causing the header badge to claim `"Gemini Live"` even when `.env`'s revoked key returned `403 PERMISSION_DENIED`.
+3. **Model Dropdown Mismatch & `/favicon.ico` 404:** `<select id="cfg-gemini-model">` failed to display custom `.env` model IDs (e.g. `gemini-3.1-flash-lite`) when not in the hardcoded `<option>` list, and browsers logged `404` for `/favicon.ico`.
+
+### Fixes Implemented
+- **100% Local CSS & Inline SVGs (`app/static/css/style.css`, `app/templates/index.html`, `app/static/js/app.js`):** Removed all external CDNs (`tailwindcss`, `cdnjs`), built a responsive **dark navy sidebar + clean light SaaS workspace** with blue/indigo/teal accents, strict `.tab-panel` / `[hidden]` rules, cache-busted asset URLs (`?v=2.1`), dedicated Settings tab, Trace inspection modal, and inline SVG icons.
+- **Accurate Cached Gemini Health Verification (`app/services/llm_client.py`, `app/main.py`):** Added `get_verified_status()` and `record_runtime_status()` so `/api/health` accurately reports `gemini_connected`, `gemini_mode`, and exact `gemini_model`. Added `/favicon.ico` SVG response.
+- **Model Input with Datalist:** Replaced the rigid `<select>` with `<input list="gemini-model-options">` so any `.env` model displays accurately.
+
+### Verification Results
+- `node --check app/static/js/app.js` → `JS syntax check OK`
+- `pytest -v` → **11 passed, 0 failed** in `6.48s` (updated `test_homepage_and_health` asserts zero external CDNs and verifies local CSS/JS/favicon/health schema)
+- Live HTTP checks against `http://127.0.0.1:8000`:
+  - `/`, `/static/css/style.css?v=2.1`, `/static/js/app.js?v=2.1`, `/favicon.ico` → all `200 OK`
+  - `/api/health?verify=true` → accurately reported `gemini_model: 'gemini-3.1-flash-lite'`, `gemini_connected: False`, `gemini_mode: 'gemini_error'` (`403 PERMISSION_DENIED` on leaked key), `email_mode: 'mock'`
+  - Verified live `sales`, `support`, `billing`, and `multi` (`Complaint` + `Billing` + `escalate_to_human`) chats, SQLite persistence, and mock email logs.

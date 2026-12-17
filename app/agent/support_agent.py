@@ -57,12 +57,16 @@ class SupportAgent:
 
         if use_live_gemini:
             try:
-                return self._run_gemini_agent(req, max_steps=settings.MAX_AGENT_STEPS)
+                res = self._run_gemini_agent(req, max_steps=settings.MAX_AGENT_STEPS)
+                llm_client.record_runtime_status(True, f"Live Gemini Agent ({settings.GEMINI_MODEL})")
+                return res
             except Exception as e:
-                logger.warning(f"Live Gemini Agent error ({e}); switching to clearly labeled offline mock mode.")
+                err_msg = f"{type(e).__name__}: {str(e)[:160]}"
+                logger.warning(f"Live Gemini Agent error ({err_msg}); switching to clearly labeled offline mock mode.")
+                llm_client.record_runtime_status(False, err_msg)
                 return self._run_mock_simulation(
                     req,
-                    fallback_reason=f"Live Gemini API error ({type(e).__name__}); executed offline simulation.",
+                    fallback_reason=f"Live Gemini API unavailable ({type(e).__name__}); executed offline simulation.",
                 )
 
         return self._run_mock_simulation(

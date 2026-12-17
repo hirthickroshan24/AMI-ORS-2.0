@@ -3,7 +3,7 @@ from typing import Any, Dict, Optional
 from fastapi import FastAPI, File, Form, Header, HTTPException, Query, Request, UploadFile
 from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, Response
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel
@@ -71,15 +71,32 @@ async def get_index(request: Request):
     return templates.TemplateResponse(request=request, name="index.html")
 
 
+@app.get("/favicon.ico", include_in_schema=False)
+async def favicon():
+    svg = (
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">'
+        '<rect width="64" height="64" rx="14" fill="#2563eb"/>'
+        '<path d="M20 26h24v16H20z" fill="none" stroke="#fff" stroke-width="4" rx="4"/>'
+        '<circle cx="27" cy="34" r="2.5" fill="#fff"/><circle cx="37" cy="34" r="2.5" fill="#fff"/>'
+        '<path d="M32 16v8" stroke="#fff" stroke-width="4" stroke-linecap="round"/>'
+        '</svg>'
+    )
+    return Response(content=svg, media_type="image/svg+xml")
+
+
 @app.get("/api/health")
-async def health_check():
+async def health_check(verify: bool = Query(False)):
     curr = get_settings()
+    gemini_status = await run_in_threadpool(llm_client.get_verified_status, verify)
     return {
         "status": "ok",
         "version": "2.0.0",
         "llm_provider": "gemini",
         "gemini_model": curr.GEMINI_MODEL,
-        "live_gemini_configured": llm_client.is_live_gemini_available(),
+        "gemini_connected": gemini_status["connected"],
+        "gemini_mode": gemini_status["mode"],
+        "gemini_status_message": gemini_status["message"],
+        "live_gemini_configured": gemini_status["connected"],
         "offline_mock_mode": curr.OFFLINE_MOCK_MODE,
         "email_mode": (curr.EMAIL_MODE or "mock").lower(),
         "database": "sqlite",
@@ -250,6 +267,7 @@ async def update_settings(
             updated_lines.append(f"{k}={sanitized_val}")
 
     env_path.write_text("\n".join(updated_lines) + "\n", encoding="utf-8")
+    llm_client.invalidate_status_cache()
     return {"status": "success", "message": "Settings updated successfully."}
 
 
