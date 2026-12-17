@@ -1,30 +1,46 @@
 import logging
-from typing import Dict, Any
-from app.models import EnrichedEnquiry, CategoryEnum
-from app.services.notification_service import notification_service
+from typing import Any, Dict, List
+from app.models import CategoryEnum, EnrichedEnquiry
+from app.services.notification_service import DEPARTMENT_META, notification_service
 
 logger = logging.getLogger(__name__)
 
+
 class CategoryRouter:
-    def route_and_notify(self, enquiry: EnrichedEnquiry) -> Dict[str, Any]:
-        """Node: Route by Category (model: Rules)"""
-        cat = enquiry.category
-        if cat == CategoryEnum.SALES:
-            res = notification_service.notify_sales(enquiry)
-            return {"routed_to": "Sales Department", "result": res}
-        elif cat == CategoryEnum.SUPPORT:
-            res = notification_service.notify_support(enquiry)
-            return {"routed_to": "Technical Support Department", "result": res}
-        elif cat == CategoryEnum.COMPLAINT:
-            res = notification_service.notify_complaint(enquiry)
-            return {"routed_to": "Customer Relations & Management", "result": res}
-        elif cat == CategoryEnum.BILLING:
-            res = notification_service.notify_billing(enquiry)
-            return {"routed_to": "Billing & Finance Department", "result": res}
-        else:
-            return {
-                "routed_to": "General Inquiries (No department routing required)",
-                "result": {"sent": False, "reason": "Category is 'Other'"}
-            }
+    """Routes enquiries to one or more department teams based on category and secondary intent."""
+
+    def route_and_notify(
+        self,
+        enquiry: EnrichedEnquiry,
+        departments: List[CategoryEnum] = None,
+        summary: str = None,
+    ) -> Dict[str, Any]:
+        target_depts = departments or [enquiry.category]
+        # Deduplicate preserving order
+        unique_depts = list(dict.fromkeys(target_depts))
+
+        routed_names: List[str] = []
+        dispatch_results: List[Dict[str, Any]] = []
+
+        for dept in unique_depts:
+            if dept == CategoryEnum.OTHER and len(unique_depts) == 1:
+                routed_names.append("General Inquiries (Standard Queue)")
+                dispatch_results.append(
+                    {"sent": False, "simulated": True, "reason": "Category is 'Other'; no department alert required"}
+                )
+                continue
+
+            res = notification_service.notify_department(dept, enquiry, custom_summary=summary)
+            dept_name = DEPARTMENT_META.get(dept, {}).get("department_name", dept.value)
+            routed_names.append(dept_name)
+            dispatch_results.append(res)
+
+        return {
+            "routed_to": ", ".join(routed_names),
+            "departments": [d.value for d in unique_depts],
+            "dispatches": dispatch_results,
+            "result": dispatch_results[0] if dispatch_results else {},
+        }
+
 
 category_router = CategoryRouter()

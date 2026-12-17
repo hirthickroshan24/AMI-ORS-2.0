@@ -1,33 +1,30 @@
-from pydantic_settings import BaseSettings, SettingsConfigDict
-from pydantic import Field
-from typing import Optional
 from pathlib import Path
-import os
+from typing import List, Optional
 from dotenv import load_dotenv
+from pydantic import Field
+from pydantic_settings import BaseSettings, SettingsConfigDict
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 load_dotenv(BASE_DIR / ".env", override=True)
 
+
 class Settings(BaseSettings):
-    # LLM Settings
-    LLM_PROVIDER: str = Field(default="openai", description="openai | gemini")
-    OPENAI_API_KEY: Optional[str] = Field(default=None)
-    OPENAI_MODEL: str = Field(default="gpt-4o-mini")
-
+    # LLM & Embeddings Provider (Google Gemini primary)
+    LLM_PROVIDER: str = Field(default="gemini", description="gemini | mock")
     GEMINI_API_KEY: Optional[str] = Field(default=None)
-    GEMINI_MODEL: str = Field(default="gemini-3.8-flash")
+    GEMINI_MODEL: str = Field(default="gemini-2.5-flash")
+    EMBEDDING_MODEL: str = Field(default="gemini-embedding-001")
+    OFFLINE_MOCK_MODE: bool = Field(default=False)
+    MAX_AGENT_STEPS: int = Field(default=6, ge=1, le=12)
 
-    # Embeddings Settings
-    EMBEDDING_PROVIDER: str = Field(default="gemini", description="openai | gemini")
-    EMBEDDING_MODEL: str = Field(default="models/gemini-embedding-001")
-
-    # Pinecone
+    # Pinecone Vector Database (Optional)
     PINECONE_API_KEY: Optional[str] = Field(default=None)
     PINECONE_INDEX_NAME: str = Field(default="customer-support-kb")
     PINECONE_CLOUD: str = Field(default="aws")
     PINECONE_REGION: str = Field(default="us-east-1")
 
-    # Email / SMTP
+    # Email / SMTP (Mock by default for safety)
+    EMAIL_MODE: str = Field(default="mock", description="mock | smtp")
     SMTP_HOST: str = Field(default="smtp.gmail.com")
     SMTP_PORT: int = Field(default=587)
     SMTP_USER: Optional[str] = Field(default=None)
@@ -35,16 +32,21 @@ class Settings(BaseSettings):
     SMTP_FROM_NAME: str = Field(default="Customer Support AI")
 
     # Department Emails
-    ADMIN_EMAIL: Optional[str] = Field(default=None)
-    SALES_EMAIL: Optional[str] = Field(default=None)
-    SUPPORT_EMAIL: Optional[str] = Field(default=None)
-    COMPLAINT_EMAIL: Optional[str] = Field(default=None)
-    BILLING_EMAIL: Optional[str] = Field(default=None)
+    ADMIN_EMAIL: Optional[str] = Field(default="admin@example.com")
+    SALES_EMAIL: Optional[str] = Field(default="sales@example.com")
+    SUPPORT_EMAIL: Optional[str] = Field(default="support@example.com")
+    COMPLAINT_EMAIL: Optional[str] = Field(default="complaints@example.com")
+    BILLING_EMAIL: Optional[str] = Field(default="billing@example.com")
 
-    # Google Sheets & Google Drive
+    # Google Sheets & Google Drive (Optional)
     GOOGLE_SERVICE_ACCOUNT_FILE: str = Field(default="credentials.json")
     GOOGLE_SHEET_ID: Optional[str] = Field(default=None)
     GOOGLE_DRIVE_FOLDER_ID: Optional[str] = Field(default=None)
+
+    # SQLite & Security
+    SQLITE_DB_PATH: str = Field(default="data/storage/ami_ors.db")
+    CORS_ALLOWED_ORIGINS: str = Field(default="http://127.0.0.1:8000,http://localhost:8000")
+    ADMIN_SETTINGS_TOKEN: Optional[str] = Field(default=None)
 
     # Server
     HOST: str = Field(default="127.0.0.1")
@@ -54,11 +56,21 @@ class Settings(BaseSettings):
     model_config = SettingsConfigDict(
         env_file=str(BASE_DIR / ".env"),
         env_file_encoding="utf-8",
-        extra="ignore"
+        extra="ignore",
     )
+
+    def resolve_path(self, path_str: str) -> Path:
+        p = Path(path_str)
+        return p if p.is_absolute() else (BASE_DIR / p)
+
+    def get_cors_origins(self) -> List[str]:
+        origins = [o.strip() for o in (self.CORS_ALLOWED_ORIGINS or "").split(",") if o.strip()]
+        return origins or ["http://127.0.0.1:8000", "http://localhost:8000"]
+
 
 def get_settings() -> Settings:
     load_dotenv(BASE_DIR / ".env", override=True)
     return Settings()
+
 
 settings = get_settings()

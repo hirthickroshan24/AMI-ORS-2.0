@@ -1,35 +1,119 @@
-import smtplib
-from email.mime.text import MIMEText
-from email.mime.multipart import MIMEMultipart
+import html
 import logging
-from typing import Dict, Any, Optional
+import smtplib
+from email.mime.multipart import MIMEMultipart
+from email.mime.text import MIMEText
+from typing import Any, Dict, Optional
 from app.config import get_settings
-from app.models import EnrichedEnquiry
+from app.database import db_manager
+from app.models import CategoryEnum, EnrichedEnquiry
 
 logger = logging.getLogger(__name__)
 
+
+DEPARTMENT_META = {
+    CategoryEnum.SALES: {
+        "department_name": "Sales Department",
+        "accent": "#16a34a",
+        "bg": "#f0fdf4",
+        "border": "#bbf7d0",
+        "heading": "New Sales Lead Identified",
+        "tag": "[SALES LEAD]",
+    },
+    CategoryEnum.SUPPORT: {
+        "department_name": "Technical Support Department",
+        "accent": "#0284c7",
+        "bg": "#f0f9ff",
+        "border": "#bae6fd",
+        "heading": "Support Ticket Created",
+        "tag": "[SUPPORT TICKET]",
+    },
+    CategoryEnum.COMPLAINT: {
+        "department_name": "Customer Relations & Management",
+        "accent": "#dc2626",
+        "bg": "#fef2f2",
+        "border": "#f87171",
+        "heading": "URGENT: Customer Complaint Escalation",
+        "tag": "[URGENT COMPLAINT]",
+    },
+    CategoryEnum.BILLING: {
+        "department_name": "Billing & Finance Department",
+        "accent": "#ca8a04",
+        "bg": "#fefce8",
+        "border": "#fde047",
+        "heading": "Billing & Financial Inquiry",
+        "tag": "[BILLING & FINANCE]",
+    },
+    CategoryEnum.OTHER: {
+        "department_name": "General Customer Support",
+        "accent": "#475569",
+        "bg": "#f8fafc",
+        "border": "#cbd5e1",
+        "heading": "General Inquiry Logged",
+        "tag": "[GENERAL INQUIRY]",
+    },
+}
+
+
 class EmailNotificationService:
+    """Dispatches sanitized HTML department notifications; defaults to safe mock logging."""
+
     def __init__(self):
         self.settings = get_settings()
 
-    def send_email(self, recipient: str, subject: str, html_body: str) -> Dict[str, Any]:
+    def _get_department_recipient(self, department: CategoryEnum) -> str:
         self.settings = get_settings()
+        mapping = {
+            CategoryEnum.SALES: self.settings.SALES_EMAIL,
+            CategoryEnum.SUPPORT: self.settings.SUPPORT_EMAIL,
+            CategoryEnum.COMPLAINT: self.settings.COMPLAINT_EMAIL,
+            CategoryEnum.BILLING: self.settings.BILLING_EMAIL,
+            CategoryEnum.OTHER: self.settings.ADMIN_EMAIL,
+        }
+        return mapping.get(department) or self.settings.ADMIN_EMAIL or "support@example.com"
+
+    def send_email(
+        self,
+        recipient: str,
+        subject: str,
+        html_body: str,
+        enquiry_id: str = "N/A",
+        department: str = "General",
+    ) -> Dict[str, Any]:
+        self.settings = get_settings()
+        email_mode = (self.settings.EMAIL_MODE or "mock").lower()
         user = self.settings.SMTP_USER
         password = self.settings.SMTP_PASSWORD
         host = self.settings.SMTP_HOST
         port = self.settings.SMTP_PORT
 
         if not recipient:
-            return {"sent": False, "reason": "No recipient email configured."}
+            return {"sent": False, "simulated": True, "reason": "No recipient email configured."}
 
-        if not user or not password:
-            logger.info(f"[SIMULATED EMAIL] To: {recipient} | Subject: {subject}")
+        # Safety guard: mock mode is the default unless EMAIL_MODE=smtp AND credentials exist
+        if email_mode != "smtp" or not user or not password:
+            reason = (
+                "EMAIL_MODE=mock active (safe default)"
+                if email_mode != "smtp"
+                else "SMTP credentials not configured"
+            )
+            logger.info(f"[MOCK EMAIL] Dept: {department} | To: {recipient} | Subject: {subject}")
+            db_manager.log_email(
+                enquiry_id=enquiry_id,
+                recipient=recipient,
+                department=department,
+                subject=subject,
+                mode="mock",
+                status="simulated",
+            )
             return {
                 "sent": True,
                 "simulated": True,
+                "mode": "mock",
                 "recipient": recipient,
+                "department": department,
                 "subject": subject,
-                "note": "SMTP credentials not provided in .env yet. Email logged to console/simulator."
+                "note": f"Mock notification logged ({reason}).",
             }
 
         try:
@@ -37,136 +121,157 @@ class EmailNotificationService:
             msg["Subject"] = subject
             msg["From"] = f"{self.settings.SMTP_FROM_NAME} <{user}>"
             msg["To"] = recipient
+            msg.attach(MIMEText(html_body, "html"))
 
-            part = MIMEText(html_body, "html")
-            msg.attach(part)
-
-            with smtplib.SMTP(host, port) as server:
+            with smtplib.SMTP(host, port, timeout=10) as server:
                 server.starttls()
                 server.login(user, password)
                 server.sendmail(user, recipient, msg.as_string())
 
-            logger.info(f"Email sent successfully to {recipient} via {host}:{port}")
-            return {"sent": True, "simulated": False, "recipient": recipient, "subject": subject}
+            db_manager.log_email(
+                enquiry_id=enquiry_id,
+                recipient=recipient,
+                department=department,
+                subject=subject,
+                mode="smtp",
+                status="sent",
+            )
+            return {
+                "sent": True,
+                "simulated": False,
+                "mode": "smtp",
+                "recipient": recipient,
+                "department": department,
+                "subject": subject,
+            }
         except Exception as e:
-            logger.error(f"Failed to send email to {recipient}: {e}")
-            return {"sent": False, "error": str(e), "recipient": recipient}
+            logger.error(f"Failed to send SMTP email to {recipient}: {e}")
+            db_manager.log_email(
+                enquiry_id=enquiry_id,
+                recipient=recipient,
+                department=department,
+                subject=subject,
+                mode="smtp",
+                status="failed",
+            )
+            return {"sent": False, "simulated": False, "error": str(e), "recipient": recipient}
+
+    def _render_html(
+        self,
+        heading: str,
+        accent: str,
+        bg: str,
+        border: str,
+        enquiry: EnrichedEnquiry,
+        custom_summary: Optional[str] = None,
+    ) -> str:
+        safe_id = html.escape(enquiry.enquiry_id)
+        safe_name = html.escape(enquiry.user_name)
+        safe_email = html.escape(enquiry.user_email)
+        safe_cat = html.escape(enquiry.category.value)
+        safe_sec = html.escape(enquiry.secondary_category or "None")
+        safe_prio = html.escape(enquiry.priority.value)
+        safe_sent = html.escape(enquiry.sentiment.value)
+        safe_reason = html.escape(custom_summary or enquiry.reasoning)
+        safe_msg = html.escape(enquiry.raw_message)
+        escalation_text = "REQUIRED" if enquiry.human_escalation_required else "Standard"
+
+        return f"""
+        <div style="font-family: Arial, sans-serif; padding: 20px; border: 1px solid {border}; border-radius: 8px;">
+            <h2 style="color: {accent};">{html.escape(heading)}</h2>
+            <p><strong>Enquiry ID:</strong> {safe_id}</p>
+            <p><strong>Customer:</strong> {safe_name} ({safe_email})</p>
+            <p><strong>Category:</strong> {safe_cat} | <strong>Secondary:</strong> {safe_sec}</p>
+            <p><strong>Priority:</strong> {safe_prio} | <strong>Sentiment:</strong> {safe_sent}</p>
+            <p><strong>Human Escalation:</strong> {escalation_text}</p>
+            <p><strong>Summary / Analysis:</strong> {safe_reason}</p>
+            <div style="background: {bg}; padding: 12px; border-left: 4px solid {accent}; margin-top: 10px;">
+                {safe_msg}
+            </div>
+        </div>
+        """
+
+    def notify_department(
+        self,
+        department: CategoryEnum,
+        enquiry: EnrichedEnquiry,
+        custom_summary: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        meta = DEPARTMENT_META.get(department, DEPARTMENT_META[CategoryEnum.OTHER])
+        recipient = self._get_department_recipient(department)
+        subject = f"{meta['tag']} {enquiry.subject}"
+        body = self._render_html(
+            heading=meta["heading"],
+            accent=meta["accent"],
+            bg=meta["bg"],
+            border=meta["border"],
+            enquiry=enquiry,
+            custom_summary=custom_summary,
+        )
+        res = self.send_email(
+            recipient=recipient,
+            subject=subject,
+            html_body=body,
+            enquiry_id=enquiry.enquiry_id,
+            department=meta["department_name"],
+        )
+        res["department_name"] = meta["department_name"]
+        return res
 
     def send_general_notification(self, enquiry: EnrichedEnquiry) -> Dict[str, Any]:
-        """Node: Email Notification (General Alert)"""
         self.settings = get_settings()
-        recipient = self.settings.ADMIN_EMAIL or self.settings.SMTP_USER or "admin@company.com"
+        recipient = self.settings.ADMIN_EMAIL or self.settings.SMTP_USER or "admin@example.com"
         subject = f"[New Enquiry Received] {enquiry.subject}"
-        html = f"""
-        <div style="font-family: Arial, sans-serif; padding: 20px; border: 1px solid #e2e8f0; border-radius: 8px;">
-            <h2 style="color: #2563eb;">New Customer Enquiry Received</h2>
-            <p><strong>Enquiry ID:</strong> {enquiry.enquiry_id}</p>
-            <p><strong>Customer:</strong> {enquiry.user_name} ({enquiry.user_email})</p>
-            <p><strong>Category:</strong> <span style="background: #e0f2fe; padding: 4px 8px; border-radius: 4px; font-weight: bold;">{enquiry.category.value}</span></p>
-            <p><strong>Priority:</strong> {enquiry.priority.value} | <strong>Sentiment:</strong> {enquiry.sentiment.value}</p>
-            <hr style="border: none; border-top: 1px solid #e2e8f0; margin: 15px 0;">
-            <p><strong>Message:</strong></p>
-            <blockquote style="background: #f8fafc; padding: 12px; border-left: 4px solid #3b82f6; margin: 0;">
-                {enquiry.raw_message}
-            </blockquote>
-        </div>
-        """
-        return self.send_email(recipient, subject, html)
+        body = self._render_html(
+            heading="New Customer Enquiry Received",
+            accent="#2563eb",
+            bg="#f8fafc",
+            border="#3b82f6",
+            enquiry=enquiry,
+        )
+        return self.send_email(
+            recipient=recipient,
+            subject=subject,
+            html_body=body,
+            enquiry_id=enquiry.enquiry_id,
+            department="General Admin",
+        )
 
     def notify_sales(self, enquiry: EnrichedEnquiry) -> Dict[str, Any]:
-        """Node: Notify Sales (Gmail send message)"""
-        self.settings = get_settings()
-        recipient = self.settings.SALES_EMAIL or self.settings.ADMIN_EMAIL or "sales@company.com"
-        subject = f"[SALES LEAD] {enquiry.subject} (High Interest)"
-        html = f"""
-        <div style="font-family: Arial, sans-serif; padding: 20px; border: 1px solid #bbf7d0; border-radius: 8px;">
-            <h2 style="color: #16a34a;">New Sales Lead Identified</h2>
-            <p><strong>Enquiry ID:</strong> {enquiry.enquiry_id}</p>
-            <p><strong>Lead Contact:</strong> {enquiry.user_name} ({enquiry.user_email})</p>
-            <p><strong>Priority:</strong> {enquiry.priority.value}</p>
-            <p><strong>Analysis:</strong> {enquiry.reasoning}</p>
-            <div style="background: #f0fdf4; padding: 12px; border-left: 4px solid #22c55e; margin-top: 10px;">
-                {enquiry.raw_message}
-            </div>
-        </div>
-        """
-        return self.send_email(recipient, subject, html)
+        return self.notify_department(CategoryEnum.SALES, enquiry)
 
     def notify_support(self, enquiry: EnrichedEnquiry) -> Dict[str, Any]:
-        """Node: Notify Support (Gmail send message)"""
-        self.settings = get_settings()
-        recipient = self.settings.SUPPORT_EMAIL or self.settings.ADMIN_EMAIL or "support@company.com"
-        subject = f"[SUPPORT TICKET] {enquiry.subject}"
-        html = f"""
-        <div style="font-family: Arial, sans-serif; padding: 20px; border: 1px solid #bae6fd; border-radius: 8px;">
-            <h2 style="color: #0284c7;">Support Ticket Created</h2>
-            <p><strong>Ticket ID:</strong> {enquiry.enquiry_id}</p>
-            <p><strong>Customer:</strong> {enquiry.user_name} ({enquiry.user_email})</p>
-            <p><strong>Priority:</strong> {enquiry.priority.value}</p>
-            <p><strong>Issue Diagnosis:</strong> {enquiry.reasoning}</p>
-            <div style="background: #f0f9ff; padding: 12px; border-left: 4px solid #0ea5e9; margin-top: 10px;">
-                {enquiry.raw_message}
-            </div>
-        </div>
-        """
-        return self.send_email(recipient, subject, html)
+        return self.notify_department(CategoryEnum.SUPPORT, enquiry)
 
     def notify_complaint(self, enquiry: EnrichedEnquiry) -> Dict[str, Any]:
-        """Node: Notify Complaint (Gmail send message)"""
-        self.settings = get_settings()
-        recipient = self.settings.COMPLAINT_EMAIL or self.settings.ADMIN_EMAIL or "complaints@company.com"
-        subject = f"[URGENT COMPLAINT ESCALATION] {enquiry.subject}"
-        html = f"""
-        <div style="font-family: Arial, sans-serif; padding: 20px; border: 2px solid #f87171; border-radius: 8px;">
-            <h2 style="color: #dc2626;">URGENT: Customer Complaint Escalation</h2>
-            <p><strong>Case ID:</strong> {enquiry.enquiry_id}</p>
-            <p><strong>Customer:</strong> {enquiry.user_name} ({enquiry.user_email})</p>
-            <p><strong>Severity:</strong> {enquiry.priority.value} | <strong>Sentiment:</strong> {enquiry.sentiment.value}</p>
-            <p><strong>Incident Analysis:</strong> {enquiry.reasoning}</p>
-            <div style="background: #fef2f2; padding: 12px; border-left: 4px solid #ef4444; margin-top: 10px;">
-                {enquiry.raw_message}
-            </div>
-        </div>
-        """
-        return self.send_email(recipient, subject, html)
+        return self.notify_department(CategoryEnum.COMPLAINT, enquiry)
 
     def notify_billing(self, enquiry: EnrichedEnquiry) -> Dict[str, Any]:
-        """Node: Notify Billing (Gmail send message)"""
-        self.settings = get_settings()
-        recipient = self.settings.BILLING_EMAIL or self.settings.ADMIN_EMAIL or "billing@company.com"
-        subject = f"[BILLING & FINANCE] {enquiry.subject}"
-        html = f"""
-        <div style="font-family: Arial, sans-serif; padding: 20px; border: 1px solid #fde047; border-radius: 8px;">
-            <h2 style="color: #ca8a04;">Billing & Financial Inquiry</h2>
-            <p><strong>Transaction/Case ID:</strong> {enquiry.enquiry_id}</p>
-            <p><strong>Customer:</strong> {enquiry.user_name} ({enquiry.user_email})</p>
-            <p><strong>Priority:</strong> {enquiry.priority.value}</p>
-            <p><strong>Secondary Category:</strong> {enquiry.secondary_category or 'None'}</p>
-            <p><strong>Human Escalation:</strong> {'REQUIRED' if enquiry.human_escalation_required else 'Standard'}</p>
-            <p><strong>Analysis:</strong> {enquiry.reasoning}</p>
-            <div style="background: #fefce8; padding: 12px; border-left: 4px solid #eab308; margin-top: 10px;">
-                {enquiry.raw_message}
-            </div>
-        </div>
-        """
-        return self.send_email(recipient, subject, html)
+        return self.notify_department(CategoryEnum.BILLING, enquiry)
 
     def test_smtp_connection(self) -> Dict[str, Any]:
         self.settings = get_settings()
+        email_mode = (self.settings.EMAIL_MODE or "mock").lower()
+        if email_mode != "smtp":
+            return {
+                "connected": True,
+                "message": "Email service running in safe MOCK mode (EMAIL_MODE=mock). Real SMTP disabled.",
+            }
+
         user = self.settings.SMTP_USER
         password = self.settings.SMTP_PASSWORD
         host = self.settings.SMTP_HOST
         port = self.settings.SMTP_PORT
-
         if not user or not password:
-            return {"connected": False, "message": "SMTP_USER and SMTP_PASSWORD are not configured in .env"}
+            return {"connected": False, "message": "SMTP_USER and SMTP_PASSWORD are not configured."}
 
         try:
             with smtplib.SMTP(host, port, timeout=10) as server:
                 server.starttls()
                 server.login(user, password)
-            return {"connected": True, "message": f"SMTP Authentication to {host}:{port} succeeded."}
+            return {"connected": True, "message": f"SMTP authentication to {host}:{port} succeeded."}
         except Exception as e:
-            return {"connected": False, "message": f"SMTP Authentication failed: {str(e)}"}
+            return {"connected": False, "message": f"SMTP authentication failed: {str(e)}"}
+
 
 notification_service = EmailNotificationService()

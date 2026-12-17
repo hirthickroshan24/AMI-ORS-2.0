@@ -1,151 +1,185 @@
+import hashlib
 import json
 import logging
-from typing import List, Dict, Any, Optional
+import math
+from typing import Any, Dict, List, Optional
 from app.config import get_settings
 
 logger = logging.getLogger(__name__)
 
+
 class LLMClient:
+    """Modern Google Gemini client powered by the official `google-genai` SDK with explicit offline mock fallback."""
+
     def __init__(self):
         self.settings = get_settings()
 
-    def get_completion(self, prompt: str, system_prompt: str = "You are a helpful assistant.", temperature: float = 0.3) -> str:
+    def is_live_gemini_available(self) -> bool:
         self.settings = get_settings()
-        provider = (self.settings.LLM_PROVIDER or "openai").lower()
+        if self.settings.OFFLINE_MOCK_MODE:
+            return False
+        if (self.settings.LLM_PROVIDER or "gemini").lower() != "gemini":
+            return False
+        return bool(self.settings.GEMINI_API_KEY and self.settings.GEMINI_API_KEY.strip())
 
-        # Try OpenAI
-        if provider == "openai" and self.settings.OPENAI_API_KEY:
-            try:
-                from openai import OpenAI
-                client = OpenAI(api_key=self.settings.OPENAI_API_KEY)
-                response = client.chat.completions.create(
-                    model=self.settings.OPENAI_MODEL or "gpt-4o-mini",
-                    messages=[
-                        {"role": "system", "content": system_prompt},
-                        {"role": "user", "content": prompt}
-                    ],
-                    temperature=temperature
-                )
-                return response.choices[0].message.content or ""
-            except Exception as e:
-                logger.error(f"OpenAI error: {e}")
-                # Fallback to local
-                return self._local_fallback_response(prompt, system_prompt)
-
-        # Try Gemini
-        if provider == "gemini" and self.settings.GEMINI_API_KEY:
-            try:
-                import google.generativeai as genai
-                genai.configure(api_key=self.settings.GEMINI_API_KEY)
-                
-                # Robust model candidate cascade
-                candidates = [
-                    self.settings.GEMINI_MODEL or "gemini-3.1-flash-lite",
-                    "gemini-3.1-flash-lite",
-                    "gemini-3.5-flash",
-                    "gemini-flash-latest",
-                    "gemini-3.8-flash"
-                ]
-                # Deduplicate preserving order
-                unique_candidates = list(dict.fromkeys(candidates))
-                
-                last_error = None
-                for m_name in unique_candidates:
-                    try:
-                        model = genai.GenerativeModel(
-                            model_name=m_name,
-                            system_instruction=system_prompt
-                        )
-                        response = model.generate_content(prompt)
-                        if response and response.text:
-                            return response.text
-                    except Exception as e:
-                        last_error = e
-                        logger.warning(f"Gemini model '{m_name}' encountered error ({e}), trying next candidate...")
-                        continue
-
-                logger.warning(f"All Gemini candidates exhausted ({last_error}). Using intelligent local policy fallback.")
-                return self._local_fallback_response(prompt, system_prompt)
-            except Exception as e:
-                logger.error(f"Gemini wrapper error: {e}")
-                return self._local_fallback_response(prompt, system_prompt)
-
-        # Local smart fallback when keys are not yet configured
-        return self._local_fallback_response(prompt, system_prompt)
-
-    def get_embedding(self, text: str, dimension: Optional[int] = 1024) -> List[float]:
+    def get_genai_client(self):
+        from google import genai
         self.settings = get_settings()
-        provider = (self.settings.EMBEDDING_PROVIDER or "openai").lower()
+        if not self.settings.GEMINI_API_KEY:
+            raise ValueError("GEMINI_API_KEY is not configured.")
+        return genai.Client(api_key=self.settings.GEMINI_API_KEY.strip())
 
-        if provider == "openai" and self.settings.OPENAI_API_KEY:
+    def get_completion(
+        self,
+        prompt: str,
+        system_prompt: str = "You are a helpful assistant.",
+        temperature: float = 0.3,
+    ) -> Dict[str, Any]:
+        """
+        Generates text via Google Gemini (`google-genai`) or returns an explicitly labeled mock response.
+        Returns: {"text": str, "is_mock": bool, "model": str, "error": Optional[str]}
+        """
+        self.settings = get_settings()
+        model_name = self.settings.GEMINI_MODEL or "gemini-2.5-flash"
+
+        if self.is_live_gemini_available():
             try:
-                from openai import OpenAI
-                client = OpenAI(api_key=self.settings.OPENAI_API_KEY)
-                resp = client.embeddings.create(
-                    model=self.settings.EMBEDDING_MODEL or "text-embedding-3-small",
-                    input=text
+                from google.genai import types
+
+                client = self.get_genai_client()
+                response = client.models.generate_content(
+                    model=model_name,
+                    contents=prompt,
+                    config=types.GenerateContentConfig(
+                        system_instruction=system_prompt,
+                        temperature=temperature,
+                    ),
                 )
-                return resp.data[0].embedding
+                text = (response.text or "").strip()
+                if text:
+                    return {
+                        "text": text,
+                        "is_mock": False,
+                        "model": model_name,
+                        "error": None,
+                    }
             except Exception as e:
-                logger.error(f"OpenAI embedding error: {e}")
-                return self._dummy_embedding(text, dimension or 1536)
-
-        if provider == "gemini" and self.settings.GEMINI_API_KEY:
-            try:
-                import google.generativeai as genai
-                genai.configure(api_key=self.settings.GEMINI_API_KEY)
-                kwargs = {
-                    "model": self.settings.EMBEDDING_MODEL or "models/gemini-embedding-001",
-                    "content": text
+                logger.warning(f"Gemini completion error on '{model_name}': {e}")
+                return {
+                    "text": self._offline_mock_completion(prompt, system_prompt),
+                    "is_mock": True,
+                    "model": "offline-mock",
+                    "error": str(e),
                 }
-                if dimension:
-                    kwargs["output_dimensionality"] = dimension
-                res = genai.embed_content(**kwargs)
-                return res["embedding"]
+
+        return {
+            "text": self._offline_mock_completion(prompt, system_prompt),
+            "is_mock": True,
+            "model": "offline-mock",
+            "error": None if self.settings.OFFLINE_MOCK_MODE else "GEMINI_API_KEY not configured",
+        }
+
+    def get_embedding(self, text: str, dimension: int = 1024) -> List[float]:
+        """Generates dense text embeddings via `google-genai` or falls back to a normalized local vector."""
+        self.settings = get_settings()
+        emb_model = self.settings.EMBEDDING_MODEL or "gemini-embedding-001"
+
+        if self.is_live_gemini_available():
+            try:
+                from google.genai import types
+
+                client = self.get_genai_client()
+                res = client.models.embed_content(
+                    model=emb_model,
+                    contents=text,
+                    config=types.EmbedContentConfig(output_dimensionality=dimension),
+                )
+                if res.embeddings and res.embeddings[0].values:
+                    return list(res.embeddings[0].values)
             except Exception as e:
-                logger.error(f"Gemini embedding error: {e}")
-                return self._dummy_embedding(text, dimension or 1024)
+                logger.warning(f"Gemini embedding error on '{emb_model}': {e}")
 
-        return self._dummy_embedding(text, dimension or 1024)
+        return self._deterministic_fallback_embedding(text, dimension)
 
-    def _dummy_embedding(self, text: str, dimension: int = 1024) -> List[float]:
-        import hashlib
+    def test_connection(self) -> Dict[str, Any]:
+        self.settings = get_settings()
+        if self.settings.OFFLINE_MOCK_MODE:
+            return {
+                "service": "Google Gemini (google-genai)",
+                "connected": False,
+                "message": "OFFLINE_MOCK_MODE=True is enabled. Disable it to test live Gemini API calls.",
+            }
+        if not self.settings.GEMINI_API_KEY:
+            return {
+                "service": "Google Gemini (google-genai)",
+                "connected": False,
+                "message": "GEMINI_API_KEY is not configured in .env.",
+            }
+        try:
+            from google.genai import types
+
+            model_name = self.settings.GEMINI_MODEL or "gemini-2.5-flash"
+            client = self.get_genai_client()
+            res = client.models.generate_content(
+                model=model_name,
+                contents="Reply with OK",
+                config=types.GenerateContentConfig(max_output_tokens=8, temperature=0.0),
+            )
+            return {
+                "service": "Google Gemini (google-genai)",
+                "connected": True,
+                "message": f"Connected to Gemini model '{model_name}' successfully.",
+                "details": {"model": model_name, "sample": (res.text or "").strip()[:30]},
+            }
+        except Exception as e:
+            return {
+                "service": "Google Gemini (google-genai)",
+                "connected": False,
+                "message": f"Gemini API handshake failed: {type(e).__name__}: {str(e)[:180]}",
+            }
+
+    @staticmethod
+    def _deterministic_fallback_embedding(text: str, dimension: int = 1024) -> List[float]:
+        """Produces a unit-normalized deterministic vector of exact dimension for offline fallback."""
         h = hashlib.sha256(text.encode("utf-8")).digest()
         base_vals = [((b / 255.0) * 2.0 - 1.0) for b in h]
         repeat_count = (dimension // len(base_vals)) + 1
-        padded = (base_vals * repeat_count)[:dimension]
-        return padded
+        vec = (base_vals * repeat_count)[:dimension]
+        norm = math.sqrt(sum(v * v for v in vec)) or 1.0
+        return [v / norm for v in vec]
 
-    def _local_fallback_response(self, prompt: str, system_prompt: str) -> str:
+    @staticmethod
+    def _offline_mock_completion(prompt: str, system_prompt: str) -> str:
         if "classify" in system_prompt.lower() or "policy" in system_prompt.lower():
             p_lower = prompt.lower()
-            if any(k in p_lower for k in ["sue", "legal", "unacceptable", "terrible", "complaint", "refund", "angry", "cancel", "disappointed", "worst"]):
-                cat = "Complaint"
-                prio = "High"
-            elif any(k in p_lower for k in ["invoice", "receipt", "billing", "charge", "payment", "fee", "tax"]):
-                cat = "Billing"
-                prio = "Medium"
-            elif any(k in p_lower for k in ["buy", "purchase", "price", "pricing", "quote", "cost", "sales", "demo", "license", "enterprise"]):
-                cat = "Sales"
-                prio = "High"
-            elif any(k in p_lower for k in ["broken", "error", "bug", "crash", "issue", "help", "how to", "install", "login"]):
-                cat = "Support"
-                prio = "Medium"
+            if any(k in p_lower for k in ["sue", "legal", "unacceptable", "terrible", "complaint", "angry", "damaged", "manager"]):
+                cat, prio = "Complaint", "High"
+            elif any(k in p_lower for k in ["invoice", "receipt", "billing", "charge", "payment", "refund", "tax"]):
+                cat, prio = "Billing", "Medium"
+            elif any(k in p_lower for k in ["buy", "purchase", "price", "pricing", "quote", "sales", "demo", "license", "enterprise"]):
+                cat, prio = "Sales", "High"
+            elif any(k in p_lower for k in ["broken", "error", "bug", "crash", "issue", "help", "how to", "install", "login", "timeout"]):
+                cat, prio = "Support", "Medium"
             else:
-                cat = "Other"
-                prio = "Low"
-            
-            return json.dumps({
-                "category": cat,
-                "secondary_category": None,
-                "confidence": 0.92,
-                "summary": prompt[:80],
-                "reasoning": f"Corporate policy rule matched customer intent for {cat}.",
-                "sentiment": "Negative" if cat == "Complaint" else "Positive" if cat == "Sales" else "Neutral",
-                "priority": prio,
-                "human_escalation_required": (cat == "Complaint")
-            })
-        
-        return "Thank you for reaching out to us. We have received your inquiry, recorded your ticket, and routed it to our specialized team according to our customer service policy. A representative has been notified and will assist you shortly."
+                cat, prio = "Other", "Low"
+
+            return json.dumps(
+                {
+                    "category": cat,
+                    "secondary_category": None,
+                    "confidence": 0.85,
+                    "summary": prompt[:80],
+                    "reasoning": f"[OFFLINE MOCK] Keyword policy match for {cat}.",
+                    "sentiment": "Negative" if cat == "Complaint" else "Positive" if cat == "Sales" else "Neutral",
+                    "priority": prio,
+                    "human_escalation_required": (cat == "Complaint"),
+                }
+            )
+
+        return (
+            "[OFFLINE MOCK RESPONSE] Thank you for contacting Customer Support. "
+            "Your inquiry has been logged in simulated mode and routed according to our policy."
+        )
+
 
 llm_client = LLMClient()

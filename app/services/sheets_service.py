@@ -1,38 +1,61 @@
-import os
-import json
 import logging
-from pathlib import Path
-from typing import List, Dict, Any, Optional
+from typing import Any, Dict, List, Optional
 from app.config import get_settings
+from app.database import db_manager
 from app.models import EnrichedEnquiry
 
 logger = logging.getLogger(__name__)
 
-STORAGE_DIR = Path(__file__).resolve().parent.parent.parent / "data" / "storage"
-STORAGE_DIR.mkdir(parents=True, exist_ok=True)
-LOCAL_STORE_PATH = STORAGE_DIR / "enquiries.json"
 
 class GoogleSheetsService:
+    """Persists enquiries to SQLite (primary local store) and optionally syncs to Google Sheets v4."""
+
     def __init__(self):
         self.settings = get_settings()
 
-    def append_enquiry(self, enquiry: EnrichedEnquiry) -> Dict[str, Any]:
+    def append_enquiry(
+        self,
+        enquiry: EnrichedEnquiry,
+        status: str = "Open",
+        routed_to: str = "Pending",
+        escalation_reason: Optional[str] = None,
+        execution_mode: str = "gemini_agent",
+    ) -> Dict[str, Any]:
         self.settings = get_settings()
-        
-        # 1. Always append to local persistent storage
-        self._append_local(enquiry)
 
-        # 2. Append to Google Sheets if credentials and Sheet ID are provided
-        creds_file = self.settings.GOOGLE_SERVICE_ACCOUNT_FILE
+        # 1. Always persist to SQLite
+        db_manager.upsert_enquiry(
+            enquiry_id=enquiry.enquiry_id,
+            session_id=enquiry.session_id,
+            user_name=enquiry.user_name,
+            user_email=enquiry.user_email,
+            raw_message=enquiry.raw_message,
+            category=enquiry.category.value,
+            secondary_category=enquiry.secondary_category,
+            priority=enquiry.priority.value,
+            sentiment=enquiry.sentiment.value,
+            confidence=enquiry.confidence,
+            reasoning=enquiry.reasoning,
+            subject=enquiry.subject,
+            status=status,
+            routed_to=routed_to,
+            human_escalation_required=enquiry.human_escalation_required,
+            escalation_reason=escalation_reason,
+            execution_mode=execution_mode,
+            created_at=enquiry.created_at,
+        )
+
+        # 2. Optionally append to Google Sheets
+        creds_path = self.settings.resolve_path(self.settings.GOOGLE_SERVICE_ACCOUNT_FILE)
         sheet_id = self.settings.GOOGLE_SHEET_ID
 
-        if creds_file and os.path.exists(creds_file) and sheet_id:
+        if creds_path.exists() and sheet_id:
             try:
                 from google.oauth2 import service_account
                 from googleapiclient.discovery import build
 
                 scopes = ["https://www.googleapis.com/auth/spreadsheets"]
-                creds = service_account.Credentials.from_service_account_file(creds_file, scopes=scopes)
+                creds = service_account.Credentials.from_service_account_file(str(creds_path), scopes=scopes)
                 service = build("sheets", "v4", credentials=creds)
 
                 row_values = [
@@ -47,81 +70,70 @@ class GoogleSheetsService:
                     "YES" if enquiry.human_escalation_required else "NO",
                     f"{enquiry.confidence:.2f}",
                     enquiry.raw_message,
-                    enquiry.reasoning
+                    enquiry.reasoning,
                 ]
 
-                body = {
-                    "values": [row_values]
-                }
-                result = service.spreadsheets().values().append(
-                    spreadsheetId=sheet_id,
-                    range="Sheet1!A:L",
-                    valueInputOption="USER_ENTERED",
-                    body=body
-                ).execute()
-
-                logger.info(f"Google Sheet row appended successfully: {result}")
+                result = (
+                    service.spreadsheets()
+                    .values()
+                    .append(
+                        spreadsheetId=sheet_id,
+                        range="Sheet1!A:L",
+                        valueInputOption="USER_ENTERED",
+                        body={"values": [row_values]},
+                    )
+                    .execute()
+                )
                 return {
                     "stored_in_google_sheets": True,
                     "sheet_id": sheet_id,
                     "updated_cells": result.get("updates", {}).get("updatedCells", 0),
-                    "stored_locally": True
+                    "stored_locally": True,
+                    "storage_backend": "sqlite",
                 }
             except Exception as e:
                 logger.error(f"Failed to append to Google Sheets: {e}")
                 return {
                     "stored_in_google_sheets": False,
                     "error": str(e),
-                    "stored_locally": True
+                    "stored_locally": True,
+                    "storage_backend": "sqlite",
                 }
 
         return {
             "stored_in_google_sheets": False,
-            "reason": "Google Service Account credentials or Sheet ID not configured yet. Saved in local persistent storage.",
-            "stored_locally": True
+            "reason": "Google Service Account credentials or Sheet ID not configured. Saved to SQLite database.",
+            "stored_locally": True,
+            "storage_backend": "sqlite",
         }
 
-    def _append_local(self, enquiry: EnrichedEnquiry):
-        try:
-            records = []
-            if LOCAL_STORE_PATH.exists():
-                with open(LOCAL_STORE_PATH, "r", encoding="utf-8") as f:
-                    records = json.load(f)
-            records.append(enquiry.model_dump())
-            with open(LOCAL_STORE_PATH, "w", encoding="utf-8") as f:
-                json.dump(records, f, indent=2)
-        except Exception as e:
-            logger.error(f"Error saving enquiry locally: {e}")
-
-    def list_all_enquiries(self) -> List[Dict[str, Any]]:
-        if LOCAL_STORE_PATH.exists():
-            try:
-                with open(LOCAL_STORE_PATH, "r", encoding="utf-8") as f:
-                    return json.load(f)
-            except Exception:
-                return []
-        return []
+    def list_all_enquiries(
+        self, limit: int = 100, category: Optional[str] = None, status: Optional[str] = None
+    ) -> List[Dict[str, Any]]:
+        return db_manager.list_enquiries(limit=limit, category=category, status=status)
 
     def test_connection(self) -> Dict[str, Any]:
         self.settings = get_settings()
-        creds_file = self.settings.GOOGLE_SERVICE_ACCOUNT_FILE
+        creds_path = self.settings.resolve_path(self.settings.GOOGLE_SERVICE_ACCOUNT_FILE)
         sheet_id = self.settings.GOOGLE_SHEET_ID
 
-        if not creds_file or not os.path.exists(creds_file):
-            return {"connected": False, "message": f"Service account file not found: {creds_file}"}
+        if not creds_path.exists():
+            return {"connected": False, "message": f"Service account file not found: {self.settings.GOOGLE_SERVICE_ACCOUNT_FILE}"}
         if not sheet_id:
             return {"connected": False, "message": "GOOGLE_SHEET_ID is not configured in .env"}
 
         try:
             from google.oauth2 import service_account
             from googleapiclient.discovery import build
+
             scopes = ["https://www.googleapis.com/auth/spreadsheets.readonly"]
-            creds = service_account.Credentials.from_service_account_file(creds_file, scopes=scopes)
+            creds = service_account.Credentials.from_service_account_file(str(creds_path), scopes=scopes)
             service = build("sheets", "v4", credentials=creds)
             sheet = service.spreadsheets().get(spreadsheetId=sheet_id).execute()
             title = sheet.get("properties", {}).get("title", "Unknown")
             return {"connected": True, "message": f"Connected to spreadsheet '{title}' successfully."}
         except Exception as e:
             return {"connected": False, "message": f"Connection failed: {str(e)}"}
+
 
 sheets_service = GoogleSheetsService()
