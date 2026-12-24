@@ -1,89 +1,74 @@
-# Architecture & Workflow Diagrams — AMI-ORS 2.0
+# Architecture and workflow — AMI-ORS 2.0
 
-## 1. System Architecture
+## System architecture
 
 ```mermaid
 flowchart TB
-    User["Customer / Evaluator Browser"]
-    UI["Dashboard UI (index.html + app.js)"]
-    API["FastAPI Backend (app/main.py)"]
-
-    subgraph AgentLayer["Autonomous Agent Layer (app/agent/)"]
-        Agent["SupportAgent (ReAct Loop, Max 6 Steps)"]
-        Guard["Policy Guardrails (Sections 14 & 18)"]
-        Toolbox["AgentToolbox (Pydantic Validation)"]
-    end
-
-    subgraph LLM["AI & Retrieval"]
-        Gemini["Google Gemini (google-genai SDK)"]
-        Mock["Offline Mock Simulation (Explicitly Labeled)"]
-        KB["Hybrid RAG (Pinecone + Local PDF/TXT)"]
-    end
-
-    subgraph Persistence["Storage & Notifications"]
-        SQLite["SQLite Database (ami_ors.db)"]
-        Sheets["Google Sheets v4 (Optional)"]
-        Email["Notification Service (Mock Default / SMTP)"]
-    end
-
-    User --> UI
-    UI -->|REST JSON| API
-    API --> Agent
-    Agent <--> Gemini
-    Agent -.->|Fallback| Mock
-    Agent <--> Toolbox
-    Agent --> Guard
-    Toolbox --> KB
-    Toolbox --> SQLite
-    Toolbox --> Sheets
-    Toolbox --> Email
+    Browser["HTML / CSS / JavaScript dashboard"] --> API["FastAPI routes"]
+    API --> Agent["SupportAgent"]
+    Agent <--> Gemini["Gemini SDK, when configured"]
+    Agent -.-> Mock["Offline simulation / fallback"]
+    Agent <--> Tools["Validated agent tools"]
+    Tools --> Retrieval["Knowledge retrieval"]
+    Retrieval --> Local["Local documents and built-in knowledge"]
+    Retrieval -.-> Pinecone["Optional Pinecone index"]
+    Tools --> DB["SQLite"]
+    Tools -.-> Sheets["Optional Google Sheets sync"]
+    Tools --> Notify["Notification service"]
+    Notify --> Email["Mock log or configured SMTP"]
+    API --> DB
 ```
 
-## 2. Dynamic Agent Execution Sequence
+FastAPI serves the dashboard and API. SQLite stores enquiries, conversation messages, tool traces, escalations and email logs. The retrieval service searches local documents and built-in knowledge, and can query Pinecone when configured. Google Sheets synchronization and SMTP delivery are optional.
+
+## Chat and ticket flow
 
 ```mermaid
 sequenceDiagram
-    participant C as Customer UI
-    participant F as FastAPI (/api/chat)
-    participant A as SupportAgent
-    participant G as Gemini (google-genai)
-    participant T as Validated Tools
-    participant DB as SQLite DB
-
-    C->>F: POST /api/chat (message, user_email)
-    F->>A: support_agent.run(request)
-    A->>G: Send prompt + 5 FunctionDeclarations
-    loop Max 6 Steps
-        G-->>A: function_call (e.g. lookup_customer_history)
-        A->>T: Validate args (Pydantic) & execute tool
-        T->>DB: Query prior tickets / KB / log ticket
-        T-->>A: Sanitized tool output
-        A->>G: Send function_response
+    participant UI as Dashboard
+    participant API as FastAPI
+    participant Agent as SupportAgent
+    participant Model as Gemini or offline simulation
+    participant Tools as Agent tools
+    participant DB as SQLite
+    UI->>API: POST /api/chat with session ID and customer details
+    API->>Agent: Run request
+    Agent->>DB: Read session history
+    Agent->>Model: Select tools or simulate locally
+    loop As needed, within configured step limit
+        Agent->>Tools: Execute validated tool call
+        Tools-->>Agent: Tool result
     end
-    G-->>A: Grounded final reply
-    A->>A: Apply Policy Guardrails (No unauthorized promises)
-    A->>DB: Save conversation turns & agent_traces
-    A-->>F: ChatResponse (reply, agent_steps, pipeline_trace)
-    F-->>C: Render reply + Agent Tool Execution Timeline
+    Agent->>Agent: Apply response guardrails
+    Agent->>DB: Save conversation and traces
+    Agent-->>API: Reply and execution details
+    API-->>UI: Display reply and timeline
 ```
 
-## 3. Policy Classification Precedence (`Customer_Inquiry_Policy_v1.0.pdf`)
+The live agent can look up customer history, search knowledge, create a ticket, route departments and request human review. Knowledge-only questions can be answered without a ticket. If live execution fails, the agent can fall back to the labelled simulation, reusing the current run state. Mock email records a simulated notification.
+
+## Dashboard and persistence
+
+Stored Enquiries calls `GET /api/enquiries` with optional search, category, status, limit and offset. Search matches partial ticket IDs, names, emails and messages without case sensitivity. Clearing the search restores the current category's results. The dashboard fetches successive pages.
+
+New Chat creates a new session ID and clears the visible conversation and timeline. Existing tickets and prior session records remain in SQLite. A request already submitted can finish after New Chat; its response is ignored by the new view.
+
+The chat and execution timeline share a responsive grid. At narrower widths the panels stack vertically.
+
+## Classification and review
 
 ```mermaid
 flowchart TD
-    Msg["Incoming Customer Message"] --> Q1{"Primary intent is dissatisfaction, damaged item, or escalation?"}
-    Q1 -->|Yes| C1["Complaint (Precedence 1)"]
-    Q1 -->|No| Q2{"Payment, invoice, charge, or refund?"}
-    Q2 -->|Yes| C2["Billing (Precedence 2)"]
-    Q2 -->|No| Q3{"Pricing, demo, quote, or enterprise purchase?"}
-    Q3 -->|Yes| C3["Sales (Precedence 3)"]
-    Q3 -->|No| Q4{"Bug, login error, or technical help?"}
-    Q4 -->|Yes| C4["Support (Precedence 4)"]
-    Q4 -->|No| C5["Other (Precedence 5)"]
-
-    C1 --> Multi["Detect Secondary Intent & Check Repeat History"]
-    C2 --> Multi
-    Multi --> Esc{"Legal threat, manager request, repeat complaint, or low confidence?"}
-    Esc -->|Yes| HITL["Escalate to Human Review Queue"]
-    Esc -->|No| Auto["Route to Department(s) & Respond"]
+    Message["Customer message"] --> Triage["Agent or offline classifier"]
+    Triage --> Intent["Primary and optional secondary intent"]
+    Intent --> Decision{"Actionable enquiry?"}
+    Decision -->|No| Answer["Answer from available knowledge or ask for clarification"]
+    Decision -->|Yes| Ticket["Create or update local ticket"]
+    Ticket --> Route["Route to relevant departments"]
+    Route --> Review{"Human review required?"}
+    Review -->|Yes| Queue["SQLite escalation queue"]
+    Review -->|No| Reply["Respond with recorded actions"]
+    Queue --> Reply
 ```
+
+The classifier applies policy precedence and can identify secondary intent. The offline classifier also handles factual support and billing combinations. The escalation dashboard supports acknowledgement, resolution and reviewer notes.

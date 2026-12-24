@@ -7,7 +7,7 @@ This log tracks all architectural decisions, code changes, security fixes, error
 ## Phase 0: Repository Hygiene, Secret Protection & Environment Setup
 
 ### Decisions
-1. **Preserve Team History:** Retained the original team commit (`4e097c88` by `ELCOT <sakash1@student.tce.edu>`) intact without rewriting remote history.
+1. **Preserve Team History:** Retained the original team commit (`4e097c88` by `ELCOT`) intact without rewriting remote history.
 2. **Untrack Secrets Safely:** Added `.gitignore` and removed `.env`, `__pycache__/`, and `data/storage/enquiries.json` from Git tracking (`git rm --cached`) without deleting local files on disk.
 3. **Safe Defaults:** Added `EMAIL_MODE=mock` (default) and `OFFLINE_MOCK_MODE` support in `.env.example` so testing and demos never dispatch unintended real emails.
 4. **Modern Dependencies:** Updated `requirements.txt` to replace deprecated `google-generativeai` with `google-genai>=1.0.0` (`google-genai==2.33.0` installed in `.venv`), and added `pypdf`, `google-auth`, `google-api-python-client`, and `pytest`.
@@ -115,3 +115,18 @@ This log tracks all architectural decisions, code changes, security fixes, error
 - `node --check app/static/js/app.js` → `JS syntax OK`
 - `.\.venv\Scripts\python.exe -m pytest -v` → **20 passed, 2 warnings in 3.31s**
 - Detailed results recorded in `docs/TEST_REPORT.md`.
+
+
+## Final documentation and verification ? 24 December 2026
+
+- Reconciled architecture, setup, demo and handover documentation with the current implementation.
+- Confirmed the pricing and troubleshooting text names are built-in knowledge labels; standalone files are absent in this checkout.
+- Isolated tests: 44 Python passed with 2 deprecation warnings, 7 JavaScript passed. The browser smoke test exited before a page result.
+- Live integrations were not tested. Earlier development records remain above.
+
+## Browser verification follow-up — 24 December 2026
+
+- Chrome exited before returning a blank page in the Windows execution environment. The underlying Windows cause remains undetermined.
+- Edge passed the existing isolated search smoke test and a temporary dashboard walkthrough covering chat, ticket listing, search, New Chat and a narrow layout.
+- The walkthrough used a temporary SQLite database and mock integration settings. Live integrations were not exercised.
+- The preceding isolated Python and JavaScript results remain the latest suite results. Application code did not change.

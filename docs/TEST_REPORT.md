@@ -1,3 +1,13 @@
+# Test report ? current verification
+
+On 24 December 2026, the isolated Python suite passed 44 tests with two dependency deprecation warnings. The JavaScript regression suite passed 7 tests. These suites were run in the preceding session and no application code changed afterward. Live integrations were not exercised.
+
+Chrome exited with code 2147483651 before returning even a blank page. The underlying Windows cause was not established. Edge returned a page and passed the existing isolated search smoke test. An additional temporary Edge walkthrough exercised dashboard loading, normal and multi-intent chat, a knowledge question, follow-up, New Chat, ticket listing, search and the narrow layout. It used a temporary SQLite database and mock integrations.
+
+Run `.\.venv\Scripts\python.exe tests/run_isolated.py` and `node --test tests/enquiry_search.test.cjs tests/chat_experience.test.cjs` from the project directory. The earlier report below records historical results and source names, including names used by built-in knowledge entries.
+
+---
+
 # Automated Test Report — AMI-ORS 2.0
 
 **Execution Date:** 2026-12-24  

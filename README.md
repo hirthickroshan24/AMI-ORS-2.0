@@ -35,6 +35,8 @@ python -m pip install -r requirements.txt
 
 For a fresh checkout, create the environment first with `python -m venv .venv`. Copy `.env.example` to `.env` only if you do not already have a local configuration. Edit the local configuration privately.
 
+For an offline demonstration, set `OFFLINE_MOCK_MODE=True`, `EMAIL_MODE=mock` and `SQLITE_DB_PATH=data/storage/demo.sqlite3` in the local configuration. Leave optional external integrations unconfigured for the demo. Offline agent simulation can still use configured retrieval integrations.
+
 ## Run locally
 
 ```powershell
@@ -52,7 +54,7 @@ Open http://127.0.0.1:8000. The API documentation is available at http://127.0.0
 | SQLite | `SQLITE_DB_PATH` defaults to `data/storage/ami_ors.db`. Existing records persist across sessions. |
 | Email and Sheets | `EMAIL_MODE=mock` keeps notifications simulated. Google Sheets synchronization is optional and requires local configuration. |
 
-Use a separate database and test integration resources for demonstrations that create tickets or ingest documents.
+Use a separate database and test integration resources for demonstrations that create tickets or ingest documents. Live Gemini requires local model and API configuration. Pinecone is optional, and local retrieval also includes built-in knowledge entries. The standalone `pricing_and_plans.txt` and `troubleshooting_guide.txt` files are optional because their example content is embedded in the retrieval service.
 
 ## Testing
 
@@ -76,13 +78,16 @@ An optional browser smoke test uses Chrome or Edge and a temporary database.
 
 Set `CHROME_PATH` to the browser executable if it is not in a standard location.
 
+On this Windows setup, Chrome exited before loading a blank page. Edge completed the isolated search smoke test. To select Edge explicitly in PowerShell, set `$env:CHROME_PATH` to the Edge executable before running the command.
+
 ## Demo workflow
 
-1. Start the application with offline mock mode and mock email enabled for a local demonstration.
-2. Select a sample enquiry, edit it and send it with the demo customer details.
-3. Review the reply and agent execution timeline. Send a follow-up to continue the session.
-4. Select **New Chat** to start a fresh conversation. Previously stored enquiries remain available.
-5. Open **Stored Enquiries**, search by ticket ID, name, email or message, and combine the search with a category.
-6. Clear the search to restore the current category's records. Open a trace or review an escalated enquiry.
+1. Configure the isolated demo database and offline settings above, then start the application and open the dashboard.
+2. Send an ordinary support enquiry using the demo customer details. Review the ticket and execution timeline.
+3. Select **Multi-Intent**, edit the sample and send it. Review the primary and secondary categories.
+4. Ask a knowledge question such as “What is your refund policy?” and inspect the sources and reply.
+5. Send a follow-up, then select **New Chat** to start a fresh session. Existing tickets remain available.
+6. Open **Stored Enquiries**, search by ticket ID, name, email or message, and combine the search with a category. Clear the search to restore the category's records.
+7. Review an escalated enquiry if one was created. Point out the offline simulation label and mock notification status.
 
 See [CODEX_HANDOVER.md](CODEX_HANDOVER.md) and [docs/ARCHITECTURE_AND_WORKFLOW.md](docs/ARCHITECTURE_AND_WORKFLOW.md) for further details.
