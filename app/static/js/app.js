@@ -1,6 +1,12 @@
 // AMI-ORS 2.0 — Self-Contained SaaS Frontend Controller (XSS-Safe Markdown + Rich Citations)
 
-const sessionId = "session-" + Math.random().toString(36).substring(2, 9);
+function createChatSessionId() {
+    return "session-" + (globalThis.crypto?.randomUUID?.() ||
+        Date.now().toString(36) + "-" + Math.random().toString(36).slice(2));
+}
+let sessionId = createChatSessionId();
+let chatRequestVersion = 0;
+let chatPending = false;
 const nodesList = [
     "trigger_chat", "classify_enquiry", "edit_fields", "store_enquiry",
     "email_notification", "route_by_category", "generate_reply", "chat_reply"
@@ -185,13 +191,40 @@ function setSamplePrompt(type) {
     const input = document.getElementById("chat-input");
     const prompts = {
         sales: "Hi, we are looking to upgrade to the Enterprise plan for 75 team members. What is your custom pricing and SLA?",
-        support: "Hello, my team is getting an authentication timeout error when configuring our API key. How do we resolve this?",
+        support: "Our team can’t access the dashboard after signing in. Can you help us troubleshoot the issue?",
         billing: "Could you send a copy of our latest tax invoice and verify a double charge on our subscription?",
         complaint: "This service has been failing all morning and my previous ticket was ignored. I want to speak to a manager immediately!",
-        multi: "I cannot log into my account, and I was charged twice this month."
+        multi: "I can’t access our account, and our latest invoice shows two charges for the same subscription. Could you help with access and review the duplicate charge?"
     };
     input.value = prompts[type] || "";
     input.focus();
+}
+
+function startNewChat() {
+    // Submitted requests may still finish on the server. Ignore their UI results.
+    chatRequestVersion++;
+    sessionId = createChatSessionId();
+    chatPending = false;
+    document.getElementById("chat-messages").innerHTML = "";
+    document.getElementById("chat-input").value = "";
+    document.getElementById("chat-send-btn").disabled = false;
+    document.getElementById("typing-indicator").hidden = true;
+    document.getElementById("trace-enquiry-id").textContent = "READY";
+    document.getElementById("trace-container").innerHTML =
+        '<div class="empty-box">Send a message to view the agent execution timeline.</div>';
+    document.getElementById("pipeline-status-text").textContent = "Ready to process customer enquiries";
+    resetPipelineNodes();
+    appendChatMessage("assistant", "AMI-ORS Support Agent", "Welcome to customer support. How can I help you today?");
+    document.getElementById("chat-input").focus();
+}
+
+function validateCustomerDetails() {
+    const name = document.getElementById("user-name");
+    const email = document.getElementById("user-email");
+    name.setCustomValidity(name.value.trim() ? "" : "Please enter a customer name.");
+    if (!name.reportValidity()) return false;
+    if (!email.reportValidity()) return false;
+    return true;
 }
 
 function resetPipelineNodes() {
@@ -205,12 +238,16 @@ function resetPipelineNodes() {
 
 async function handleChatSubmit(e) {
     e.preventDefault();
+    if (chatPending) return;
     const input = document.getElementById("chat-input");
     const msg = input.value.trim();
     if (!msg) return;
+    if (!validateCustomerDetails()) return;
 
-    const userName = document.getElementById("user-name").value.trim() || "Alex Rivera";
-    const userEmail = document.getElementById("user-email").value.trim() || "alex.rivera@example.com";
+    const userName = document.getElementById("user-name").value.trim();
+    const userEmail = document.getElementById("user-email").value.trim();
+    const requestVersion = ++chatRequestVersion;
+    chatPending = true;
 
     appendChatMessage("user", userName, msg);
     input.value = "";
@@ -235,6 +272,7 @@ async function handleChatSubmit(e) {
                 user_email: userEmail
             })
         });
+        if (requestVersion !== chatRequestVersion) return;
 
         if (!response.ok) {
             let errMsg = `HTTP ${response.status}`;
@@ -246,6 +284,7 @@ async function handleChatSubmit(e) {
         }
 
         const data = await response.json();
+        if (requestVersion !== chatRequestVersion) return;
         updatePipelineNodes(data.pipeline_trace || []);
         renderAgentTimeline(data.agent_steps || [], data.is_mock);
 
@@ -264,11 +303,15 @@ async function handleChatSubmit(e) {
         refreshEscalationBadge();
         refreshHealthBanner(false);
     } catch (err) {
+        if (requestVersion !== chatRequestVersion) return;
         appendChatMessage("assistant", "System Error", `Unable to process request: ${err.message}`);
         document.getElementById("pipeline-status-text").textContent = "Request failed";
     } finally {
-        typingEl.hidden = true;
-        sendBtn.disabled = false;
+        if (requestVersion === chatRequestVersion) {
+            chatPending = false;
+            typingEl.hidden = true;
+            sendBtn.disabled = false;
+        }
     }
 }
 
@@ -495,19 +538,50 @@ async function updateEscalationStatus(enquiryId, status) {
     }
 }
 
+let enquirySearchTimer = null;
+let enquiryLoadVersion = 0;
+function debouncedLoadEnquiries() {
+    clearTimeout(enquirySearchTimer);
+    // Invalidate in-flight results as soon as the input changes.
+    enquiryLoadVersion++;
+    if (!document.getElementById("enquiry-search-input").value.trim()) {
+        loadEnquiries();
+        return;
+    }
+    enquirySearchTimer = setTimeout(() => loadEnquiries(), 180);
+}
+
 async function loadEnquiries() {
+    clearTimeout(enquirySearchTimer);
+    const version = ++enquiryLoadVersion;
     const tbody = document.getElementById("enquiries-tbody");
     const cat = document.getElementById("enquiry-filter-category").value;
+    const searchEl = document.getElementById("enquiry-search-input");
+    const search = searchEl ? searchEl.value.trim() : "";
     tbody.innerHTML = `<tr><td colspan="8" style="text-align:center; padding:20px; color:var(--text-muted);"><span class="spinner"></span> Loading enquiries...</td></tr>`;
 
     try {
-        const url = cat ? `/api/enquiries?category=${encodeURIComponent(cat)}` : "/api/enquiries";
-        const res = await fetch(url);
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        const list = await res.json();
+        const params = new URLSearchParams();
+        if (cat) params.set("category", cat);
+        if (search) params.set("search", search);
+        const pageSize = 500;
+        params.set("limit", String(pageSize));
+        const list = [];
+        while (true) {
+            if (list.length) params.set("offset", String(list.length));
+            const res = await fetch(`/api/enquiries?${params.toString()}`);
+            if (!res.ok) throw new Error(`HTTP ${res.status}`);
+            const page = await res.json();
+            if (version !== enquiryLoadVersion) return;
+            list.push(...page);
+            if (page.length < pageSize) break;
+        }
 
         if (!list || list.length === 0) {
-            tbody.innerHTML = `<tr><td colspan="8" style="text-align:center; padding:24px; color:var(--text-muted);">No enquiries stored yet. Send a message in Live AI Agent to create one.</td></tr>`;
+            const emptyMsg = (cat || search)
+                ? "No matching enquiries found."
+                : "No enquiries stored yet. Send a message in Live AI Agent to create one.";
+            tbody.innerHTML = `<tr><td colspan="8" style="text-align:center; padding:24px; color:var(--text-muted);">${emptyMsg}</td></tr>`;
             return;
         }
 
@@ -537,6 +611,7 @@ async function loadEnquiries() {
             `;
         }).join("");
     } catch (err) {
+        if (version !== enquiryLoadVersion) return;
         tbody.innerHTML = `<tr><td colspan="8" style="padding:16px; color:var(--rose);">Failed to load enquiries: ${escapeHtml(err.message)}</td></tr>`;
     }
 }

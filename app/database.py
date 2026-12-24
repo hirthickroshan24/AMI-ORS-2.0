@@ -211,6 +211,8 @@ class DatabaseManager:
         limit: int = 100,
         category: Optional[str] = None,
         status: Optional[str] = None,
+        search: Optional[str] = None,
+        offset: int = 0,
     ) -> List[Dict[str, Any]]:
         self.ensure_initialized()
         clauses = []
@@ -221,13 +223,22 @@ class DatabaseManager:
         if status:
             clauses.append("status = ?")
             params.append(status)
+        if search and search.strip():
+            term = search.strip().casefold()
+            clauses.append(
+                "(instr(casefold(enquiry_id), ?) > 0 OR instr(casefold(user_name), ?) > 0 "
+                "OR instr(casefold(user_email), ?) > 0 OR instr(casefold(raw_message), ?) > 0)"
+            )
+            params.extend([term, term, term, term])
 
         where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-        sql = f"SELECT * FROM enquiries {where_sql} ORDER BY created_at DESC, rowid DESC LIMIT ?"
-        params.append(limit)
+        sql = f"SELECT * FROM enquiries {where_sql} ORDER BY created_at DESC, rowid DESC LIMIT ? OFFSET ?"
+        params.extend([limit, offset])
 
         with self._lock:
             with self._connect() as conn:
+                if search and search.strip():
+                    conn.create_function("casefold", 1, lambda value: (value or "").casefold(), deterministic=True)
                 rows = conn.execute(sql, params).fetchall()
         return [self._row_to_enquiry(r) for r in rows]
 
@@ -277,6 +288,17 @@ class DatabaseManager:
                 conn.commit()
         return self.get_enquiry(enquiry_id)
 
+    def update_enquiry_execution_mode(self, enquiry_id: str, execution_mode: str):
+        self.ensure_initialized()
+        now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        with self._lock:
+            with self._connect() as conn:
+                conn.execute(
+                    "UPDATE enquiries SET execution_mode = ?, updated_at = ? WHERE enquiry_id = ?",
+                    (execution_mode, now, enquiry_id),
+                )
+                conn.commit()
+
     def create_escalation(
         self,
         enquiry_id: str,
@@ -306,12 +328,13 @@ class DatabaseManager:
                     """
                     UPDATE enquiries
                     SET human_escalation_required = 1,
+                        priority = ?,
                         escalation_reason = ?,
                         status = 'Escalated',
                         updated_at = ?
                     WHERE enquiry_id = ?
                     """,
-                    (reason, now, enquiry_id),
+                    (priority, reason, now, enquiry_id),
                 )
                 conn.commit()
                 row = conn.execute(

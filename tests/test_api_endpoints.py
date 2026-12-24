@@ -95,3 +95,58 @@ def test_settings_validation():
 
     bad = client.post("/api/settings", json={"settings": {"MALICIOUS_ENV": "1"}})
     assert bad.status_code == 400
+
+
+def test_enquiries_search_and_category_filter():
+    home = client.get("/")
+    assert 'id="enquiry-search-input"' in home.text
+    js = client.get("/static/js/app.js")
+    assert "No matching enquiries found." in js.text
+
+    # Create two distinct enquiries in isolated test DB
+    r1 = client.post(
+        "/api/chat",
+        json={
+            "message": "I need Enterprise pricing for Nimbus widgets.",
+            "session_id": "search-s1",
+            "user_name": "Priya Nair",
+            "user_email": "priya.nair@example.com",
+        },
+    )
+    r2 = client.post(
+        "/api/chat",
+        json={
+            "message": "I forgot my password for the dashboard.",
+            "session_id": "search-s2",
+            "user_name": "Marcus Chen",
+            "user_email": "marcus.chen@example.com",
+        },
+    )
+    assert r1.status_code == 200 and r2.status_code == 200
+    id1 = r1.json()["enquiry_id"]
+
+    # Search by ticket ID
+    by_id = client.get(f"/api/enquiries?search={id1}").json()
+    assert len(by_id) == 1 and by_id[0]["enquiry_id"] == id1
+
+    # Search by customer name
+    by_name = client.get("/api/enquiries?search=Priya").json()
+    assert len(by_name) == 1 and by_name[0]["user_email"] == "priya.nair@example.com"
+
+    # Search by customer email
+    by_email = client.get("/api/enquiries?search=marcus.chen@example.com").json()
+    assert len(by_email) == 1 and by_email[0]["user_name"] == "Marcus Chen"
+
+    # Search by message content
+    by_msg = client.get("/api/enquiries?search=password").json()
+    assert len(by_msg) == 1 and by_msg[0]["user_name"] == "Marcus Chen"
+
+    # Combined search + category filter (matching vs non-matching)
+    combo_hit = client.get("/api/enquiries?category=Support&search=password").json()
+    assert len(combo_hit) == 1
+    combo_miss = client.get("/api/enquiries?category=Billing&search=password").json()
+    assert combo_miss == []
+
+    # Unmatched search returns empty list
+    no_match = client.get("/api/enquiries?search=nonexistent_xyz_999").json()
+    assert no_match == []

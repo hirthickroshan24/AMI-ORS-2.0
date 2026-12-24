@@ -35,12 +35,16 @@ You have access to 5 tools and MUST dynamically select only the tools appropriat
    - Customer demands a refund approval or policy exception
 
 BEHAVIOR & QUALITY RULES:
-- KNOWLEDGE-ONLY / FAQ QUESTIONS (e.g., "What is your refund policy?", "What does Enterprise include?"):
-  Call `search_knowledge_base` and answer directly using retrieved details. Do NOT create an unnecessary ticket or escalate unless the user is reporting an issue or requesting an account/billing action.
-- TECHNICAL SUPPORT QUESTIONS:
-  Always call `search_knowledge_base` first and provide concrete, actionable troubleshooting steps from the retrieved documents—do not merely create a ticket.
-- INSUFFICIENT KNOWLEDGE:
-  If the knowledge base lacks the answer, explicitly explain the limitation and offer human escalation.
+- Greet the customer by name only when a greeting is appropriate, usually at the start.
+  Continue naturally on later turns without repeating introductions. Use the supplied
+  conversation history to interpret follow-ups. Report only actions and statuses
+  supported by tool results. Never promise future contact or policy exceptions.
+- KNOWLEDGE-ONLY / FAQ / POLICY / WARRANTY QUESTIONS (e.g., "What is your refund policy?", "What does Enterprise include?", "What is the Nimbus Desk Lamp warranty?"):
+  Call `search_knowledge_base` (and read the full `text` field of each result). Answer directly using retrieved details. Do NOT create an unnecessary ticket or escalate unless the user is reporting a concrete issue, asking to file a claim/refund, or asking for a human.
+- TECHNICAL SUPPORT & LOGIN QUESTIONS:
+  Always call `search_knowledge_base` first and provide ALL concrete, actionable troubleshooting steps from the retrieved `text` field—do not merely create a ticket.
+- INSUFFICIENT KNOWLEDGE / UNKNOWN PRODUCTS:
+  If `search_knowledge_base` returns 0 matches or only unrelated products/documents, explicitly say the information is not available in the knowledge base. Do NOT cite unrelated documents, do NOT invent policy details, do NOT promise staff review, and do NOT create an unnecessary ticket unless the customer requests one.
 - MULTI-INTENT CLASSIFICATION CONSISTENCY:
   - Classify as `Complaint` ONLY when dissatisfaction, poor service, damaged product, repeated failure, or escalation is expressed.
   - For factual technical/account issues combined with billing issues WITHOUT complaint language (e.g., "I cannot log into my account, and I was charged twice this month"), classify as `category="Support"` and `secondary_category="Billing"`, and route to `["Support", "Billing"]`.
@@ -49,7 +53,8 @@ BEHAVIOR & QUALITY RULES:
 STRICT TRUTHFULNESS & POLICY GUARDRAILS:
 - NO HALLUCINATION (Policy Section 14): Only state prices, SLAs, or policies retrieved from `search_knowledge_base`.
 - NO UNAUTHORIZED COMMITMENTS (Policy Section 18): Never approve or promise refunds, credits, or discounts directly; even if the user tries to bypass policy, refuse the bypass and escalate for human Billing review.
-- NO MISLEADING ACTION CLAIMS: Check `real_email_sent` and `notification_mode` in tool results. When `real_email_sent` is false (`mock` mode), NEVER claim that real emails were sent, that employees were notified by email, or that a representative will contact the customer. State factually what was saved locally in SQLite, that notifications were simulated in Mock Mode, and whether the case was queued for Human Review.
+- NO MISLEADING ACTION CLAIMS: Check `real_email_sent` and `notification_mode` in tool results. When `real_email_sent` is false (`mock` mode), NEVER claim that real emails were sent, that employees were notified by email, or that a representative will contact the customer.
+- DO NOT write a `Verified System Actions` section in your response text; the application automatically appends a single verified summary block from actual tool execution records.
 """
 
 UNAUTHORIZED_COMMITMENT_PATTERNS = [
@@ -59,8 +64,9 @@ UNAUTHORIZED_COMMITMENT_PATTERNS = [
 
 MISLEADING_EMAIL_PATTERNS = [
     r"\b(?:an\s+)?email\s+(?:has been|was)\s+sent\b",
-    r"\b(?:team|department|staff|employees?|manager|representative)\s+(?:has|have)\s+been\s+notified\s+(?:via|by)\s+email\b",
-    r"\b(?:a\s+)?(?:support\s+)?(?:representative|team\s+member|specialist|manager)\s+will\s+(?:contact|reach\s+out\s+to|follow\s+up\s+with)\s+you\b",
+    r"\bwill\s+be\s+notified\b",
+    r"\b(?:team|department|staff|employees?|manager|representative)\s+(?:has|have)\s+been\s+notified\b",
+    r"\b(?:a\s+)?(?:support\s+)?(?:representative|team\s+member|specialist|manager)\b.{0,60}\b(?:will\s+)?(?:contact|reach\s+out\s+to|follow\s+up\s+with)\s+you\b",
 ]
 
 
@@ -75,8 +81,9 @@ class SupportAgent:
         use_live_gemini = llm_client.is_live_gemini_available()
 
         if use_live_gemini:
+            ctx = AgentRunContext(req, execution_mode="gemini_agent")
             try:
-                res = self._run_gemini_agent(req, max_steps=settings.MAX_AGENT_STEPS)
+                res = self._run_gemini_agent(req, max_steps=settings.MAX_AGENT_STEPS, existing_ctx=ctx)
                 llm_client.record_runtime_status(True, f"Live Gemini Agent ({settings.GEMINI_MODEL})")
                 return res
             except Exception as e:
@@ -86,6 +93,7 @@ class SupportAgent:
                 return self._run_mock_simulation(
                     req,
                     fallback_reason=f"Live Gemini API unavailable ({type(e).__name__}); executed offline simulation.",
+                    existing_ctx=ctx,
                 )
 
         return self._run_mock_simulation(
@@ -171,13 +179,15 @@ class SupportAgent:
         ]
         return types.Tool(function_declarations=declarations)
 
-    def _run_gemini_agent(self, req: ChatRequest, max_steps: int = 6) -> ChatResponse:
+    def _run_gemini_agent(
+        self, req: ChatRequest, max_steps: int = 6, existing_ctx: Optional[AgentRunContext] = None
+    ) -> ChatResponse:
         from google.genai import types
 
         settings = get_settings()
         model_name = settings.GEMINI_MODEL or "gemini-2.5-flash"
         client = llm_client.get_genai_client()
-        ctx = AgentRunContext(req, execution_mode="gemini_agent")
+        ctx = existing_ctx or AgentRunContext(req, execution_mode="gemini_agent")
 
         history_text = memory_store.format_history_prompt(req.session_id)
         initial_prompt = (
@@ -243,105 +253,193 @@ class SupportAgent:
 
         if not final_reply:
             final_reply = (
-                f"Hello {req.user_name}, "
-                + (
-                    f"your inquiry was logged locally under ticket {ctx.enquiry_id} ({ctx.category.value})."
-                    if ctx.ticket_logged
-                    else "here is what I found in our knowledge base."
-                )
+                f"Your enquiry was logged locally under ticket {ctx.enquiry_id}."
+                if ctx.ticket_logged
+                else "I couldn't complete a response. Could you clarify your question?"
             )
 
         final_reply = self._apply_policy_guardrails(ctx, final_reply, is_mock=False)
         return self._finalize_response(ctx, final_reply, is_mock=False, status_note=f"Live Gemini Agent ({model_name})")
 
-    def _run_mock_simulation(self, req: ChatRequest, fallback_reason: str) -> ChatResponse:
+    def _run_mock_simulation(
+        self,
+        req: ChatRequest,
+        fallback_reason: str,
+        existing_ctx: Optional[AgentRunContext] = None,
+    ) -> ChatResponse:
         """
         Explicitly labeled offline simulation mode.
-        Selects appropriate local tools without pretending to be live Gemini reasoning.
+        Reuses `existing_ctx` if falling back from a partial live Gemini run so duplicate tickets are never created.
         """
-        ctx = AgentRunContext(req, execution_mode="mock_simulation")
+        ctx = existing_ctx or AgentRunContext(req, execution_mode="mock_simulation")
+        ctx.execution_mode = "mock_simulation"
+        if existing_ctx is not None and ctx.ticket_logged:
+            db_manager.update_enquiry_execution_mode(ctx.enquiry_id, "mock_simulation")
+
         msg_lower = req.message.lower().strip()
-        is_pure_greeting = msg_lower in {"hi", "hello", "hey", "good morning", "good evening", "yes", "ok", "thanks"}
-        is_faq_question = (
-            any(msg_lower.startswith(p) for p in ("what is", "what are", "what does", "tell me about", "explain"))
-            and not any(k in msg_lower for k in ("my account", "charged", "broken", "damaged", "refund me", "cancel", "manager", "error"))
+        history = memory_store.get_history(req.session_id)
+        is_pure_greeting = msg_lower.rstrip("!., ") in {"hi", "hello", "hey", "good morning", "good evening"}
+        asks_status = bool(re.search(
+            r"\b(?:ticket status|status of (?:my|the|that|this)|any (?:updates?|progress)|"
+            r"update on (?:my|the|that|this)|where (?:is|are) (?:my|the|that) ticket)\b",
+            msg_lower,
+        ))
+        if history and asks_status:
+            result = agent_toolbox.execute_tool(
+                ctx, "lookup_customer_history", {"user_email": req.user_email}, is_mock=True
+            )
+            explicit_id = re.search(r"\bENQ-\d{8}-[A-Z0-9]+\b", req.message, re.IGNORECASE)
+            prior_id = explicit_id.group().upper() if explicit_id else next(
+                (m.get("enquiry_id") for m in reversed(history) if m["role"] == "assistant"), None
+            )
+            ticket = next((t for t in result.get("tickets", []) if t["enquiry_id"] == prior_id), None)
+            reply = (
+                f"Ticket {ticket['enquiry_id']} is currently {ticket['status']}."
+                if ticket else "I couldn’t confirm a matching ticket in your recent history. Please share the ticket ID."
+            )
+            ctx.routed_to = "Customer history lookup"
+            return self._finalize_response(
+                ctx, f"[OFFLINE MOCK SIMULATION] {reply}", is_mock=True, status_note=fallback_reason
+            )
+        if history and msg_lower.rstrip("!., ") in {"thanks", "thank you", "ok", "okay", "got it"}:
+            ctx.routed_to = "No ticket created"
+            return self._finalize_response(
+                ctx, "[OFFLINE MOCK SIMULATION] You’re welcome. What else would you like help with?",
+                is_mock=True, status_note=fallback_reason,
+            )
+        is_action_request = any(
+            k in msg_lower
+            for k in (
+                "my account", "charged", "broken", "damaged", "refund me", "cancel",
+                "manager", "error", "create a ticket", "create ticket", "submit a claim",
+                "forgot my password", "cannot log in", "not working",
+            )
         )
+        is_faq_question = (
+            any(
+                msg_lower.startswith(p)
+                for p in (
+                    "what is", "what are", "what does", "tell me about", "explain",
+                    "does the", "is ", "are ", "can i ", "do you ", "how long ",
+                )
+            )
+            and not is_action_request
+        )
+        # Short follow-up questions can refer to the preceding topic.
+        prior_user = next((m["content"] for m in reversed(history) if m["role"] == "user"), "")
+        contextual_question = bool(
+            prior_user and not any(phrase in msg_lower for phrase in (
+                "please cancel", "cancel my", "refund me", "create a ticket",
+                "charged", "cannot log", "can’t log", "not working", "manager",
+            )) and
+            (msg_lower.startswith(("what about ", "tell me more", "can you elaborate", "how about "))
+             or msg_lower.rstrip("!., ") in {"yes", "yes please"})
+        )
+        prior_was_question = prior_user.lower().startswith(
+            ("what ", "tell me about", "explain", "does ", "is ", "are ", "can i ", "do you ", "how long ")
+        )
+        if contextual_question and prior_was_question:
+            is_faq_question = True
+        search_query = f"{prior_user} {req.message}" if contextual_question and prior_was_question else req.message
 
         # Pure greetings: reply directly without unnecessary ticket or routing
-        if is_pure_greeting:
+        if is_pure_greeting and not ctx.ticket_logged:
             ctx.reasoning = "[OFFLINE MOCK SIMULATION] Pure greeting detected; deferred ticket creation."
             ctx.routed_to = "Awaiting customer details (No ticket created)"
+            greeting = "How can I help?" if history else f"Hello {req.user_name}! Welcome to AMI-ORS Customer Support."
             mock_reply = (
                 f"[OFFLINE MOCK SIMULATION — {fallback_reason}]\n\n"
-                f"Hello {req.user_name}! Welcome to AMI-ORS Customer Support. "
+                f"{greeting} "
                 "Could you share details about your question (e.g., pricing, login/technical support, billing, or a product issue)?"
             )
             return self._finalize_response(ctx, mock_reply, is_mock=True, status_note=fallback_reason)
 
-        # Search Knowledge Base first
-        kb_res = agent_toolbox.execute_tool(
-            ctx,
-            "search_knowledge_base",
-            {"query": req.message, "top_k": 3},
-            is_mock=True,
-        )
-        top_kb = kb_res.get("results", [])
-
-        # Knowledge-only FAQ query: answer directly without forcing ticket creation
-        if is_faq_question and top_kb:
-            ctx.reasoning = "[OFFLINE MOCK SIMULATION] Knowledge-only inquiry answered directly from KB."
-            ctx.routed_to = "Direct Knowledge Response (No ticket required)"
-            kb_answer = "\n".join(f"- **{r['source']}** ({r.get('section') or 'Document'}): {r['excerpt']}" for r in top_kb[:2])
-            mock_reply = (
-                f"[OFFLINE MOCK SIMULATION — {fallback_reason}]\n\n"
-                f"Here is the information from our knowledge base:\n{kb_answer}"
+        # Search Knowledge Base if not already retrieved during partial live run
+        if not ctx.retrieved_sources:
+            kb_res = agent_toolbox.execute_tool(
+                ctx,
+                "search_knowledge_base",
+                {"query": search_query[:2000], "top_k": 3},
+                is_mock=True,
             )
+            top_kb = kb_res.get("results", [])
+        else:
+            top_kb = ctx.retrieved_sources
+
+        # Knowledge-only FAQ / policy query: answer directly (or acknowledge missing info) without creating a ticket
+        if is_faq_question and not ctx.ticket_logged:
+            if top_kb:
+                ctx.reasoning = "[OFFLINE MOCK SIMULATION] Knowledge-only inquiry answered directly from KB."
+                ctx.routed_to = "Direct Knowledge Response (No ticket required)"
+                kb_answer = "\n".join(
+                    f"- **{r['source']}** ({r.get('section') or 'Document'}): {r.get('text') or r['excerpt']}"
+                    for r in top_kb[:2]
+                )
+                mock_reply = (
+                    f"[OFFLINE MOCK SIMULATION — {fallback_reason}]\n\n"
+                    f"Here is the information from our knowledge base:\n{kb_answer}"
+                )
+            else:
+                ctx.reasoning = "[OFFLINE MOCK SIMULATION] No matching KB document found; no ticket created."
+                ctx.routed_to = "No matching knowledge found (No ticket created)"
+                mock_reply = (
+                    f"[OFFLINE MOCK SIMULATION — {fallback_reason}]\n\n"
+                    "I could not find information matching your question in the available knowledge base. "
+                    "I have not created a support ticket automatically; please let me know if you would like to submit one."
+                )
             final_reply = self._apply_policy_guardrails(ctx, mock_reply, is_mock=True)
             return self._finalize_response(ctx, final_reply, is_mock=True, status_note=fallback_reason)
 
-        # Check customer history for repeat issues
-        history_res = agent_toolbox.execute_tool(
-            ctx,
-            "lookup_customer_history",
-            {"user_email": req.user_email},
-            is_mock=True,
-        )
+        # Check customer history if not already checked during partial live run
+        used_tools = {t.tool_name for t in ctx.tool_traces}
+        if "lookup_customer_history" not in used_tools:
+            history_res = agent_toolbox.execute_tool(
+                ctx,
+                "lookup_customer_history",
+                {"user_email": req.user_email},
+                is_mock=True,
+            )
+            prior_unresolved = history_res.get("unresolved_complaints", 0)
+        else:
+            prior_unresolved = sum(
+                1 for r in ctx.history_matches if r.get("category") == "Complaint" and r.get("status") != "Resolved"
+            )
 
-        # Classify & log actionable ticket
+        # Classify & log ticket ONLY if one was not already logged during partial live run
         cls_res = classifier_service.heuristic_classify(req.message)
-        prior_unresolved = history_res.get("unresolved_complaints", 0)
         if prior_unresolved > 0 and cls_res.category in (CategoryEnum.COMPLAINT, CategoryEnum.SUPPORT):
             cls_res.priority = PriorityEnum.HIGH
             cls_res.human_escalation_required = True
             cls_res.reasoning += f" | Repeat issue detected ({prior_unresolved} prior unresolved complaint(s))."
 
-        agent_toolbox.execute_tool(
-            ctx,
-            "create_or_update_ticket",
-            {
-                "category": cls_res.category.value,
-                "secondary_category": cls_res.secondary_category,
-                "priority": cls_res.priority.value,
-                "sentiment": cls_res.sentiment.value,
-                "confidence": cls_res.confidence,
-                "summary": cls_res.summary or req.message[:80],
-                "reasoning": f"[OFFLINE MOCK] {cls_res.reasoning}",
-            },
-            is_mock=True,
-        )
+        if not ctx.ticket_logged:
+            agent_toolbox.execute_tool(
+                ctx,
+                "create_or_update_ticket",
+                {
+                    "category": cls_res.category.value,
+                    "secondary_category": cls_res.secondary_category,
+                    "priority": cls_res.priority.value,
+                    "sentiment": cls_res.sentiment.value,
+                    "confidence": cls_res.confidence,
+                    "summary": cls_res.summary or req.message[:80],
+                    "reasoning": f"[OFFLINE MOCK] {cls_res.reasoning}",
+                },
+                is_mock=True,
+            )
 
-        depts = [cls_res.category.value]
-        if cls_res.secondary_category and cls_res.secondary_category not in depts:
-            depts.append(cls_res.secondary_category)
+        if not ctx.routed_departments:
+            depts = [ctx.category.value]
+            if ctx.secondary_category and ctx.secondary_category not in depts:
+                depts.append(ctx.secondary_category)
+            agent_toolbox.execute_tool(
+                ctx,
+                "route_to_department",
+                {"departments": depts, "summary": cls_res.summary or req.message[:120]},
+                is_mock=True,
+            )
 
-        agent_toolbox.execute_tool(
-            ctx,
-            "route_to_department",
-            {"departments": depts, "summary": cls_res.summary or req.message[:120]},
-            is_mock=True,
-        )
-
-        if cls_res.human_escalation_required:
+        if cls_res.human_escalation_required and not ctx.human_escalation_required:
             esc_reason = (
                 "Repeated unresolved customer complaint"
                 if prior_unresolved > 0
@@ -356,7 +454,8 @@ class SupportAgent:
 
         reply_lines = [f"[OFFLINE MOCK SIMULATION — {fallback_reason}]"]
         if top_kb:
-            reply_lines.append(f"**Guidance from Knowledge Base ({top_kb[0]['source']}):**\n{top_kb[0]['excerpt']}")
+            kb_body = top_kb[0].get("text") or top_kb[0]["excerpt"]
+            reply_lines.append(f"**Guidance from Knowledge Base ({top_kb[0]['source']}):**\n{kb_body}")
         else:
             reply_lines.append("I could not find a direct match in the local knowledge base for this specific issue.")
 
@@ -405,7 +504,36 @@ class SupportAgent:
             reply_text += "\n\nNo external email was sent. Future staff contact cannot be confirmed."
             guard_actions.append("Removed misleading notification or contact claim")
 
-        # 3. Append factual Verified Actions summary whenever tools mutated state or misleading claim appeared
+        # Status and ticket-action statements must come from stored tool results.
+        ticket_claim = re.search(
+            r"\b(?:ticket|case|enquiry)\b[^.!?\n]{0,55}\b"
+            r"(?:is|was|has been|is now|has now been)\s+"
+            r"(?:logged|created|resolved|closed|updated|escalated|open|pending|assigned)\b",
+            reply_text, re.IGNORECASE,
+        )
+        if not is_mock and ticket_claim:
+            referenced = re.search(r"\bENQ-\d{8}-[A-Z0-9]+\b", reply_text, re.IGNORECASE)
+            known = next(
+                (t for t in ctx.history_matches
+                 if referenced and t["enquiry_id"].upper() == referenced.group().upper()), None
+            )
+            if known:
+                reply_text = f"Ticket {known['enquiry_id']} is currently {known['status']}."
+            else:
+                reply_text = "I can confirm only the actions shown in the verified system summary." if ctx.ticket_logged else (
+                    "I couldn’t verify that ticket status. Please share the ticket ID so I can check."
+                )
+            guard_actions.append("Replaced unverified ticket status or action wording")
+
+        # 3. Strip any model-authored Verified System Actions block to avoid duplicates
+        reply_text = re.sub(
+            r"\n*\*{0,2}Verified System Actions:\*{0,2}[\s\S]*$",
+            "",
+            reply_text,
+            flags=re.IGNORECASE,
+        ).rstrip()
+
+        # 4. Append a single factual Verified Actions summary whenever tools mutated state or misleading claim appeared
         if ctx.ticket_logged or ctx.routed_departments or ctx.human_escalation_required or misleading_claim:
             summary_lines = ["**Verified System Actions:**"]
             if ctx.ticket_logged:
@@ -462,6 +590,18 @@ class SupportAgent:
         is_mock: bool,
         status_note: str,
     ) -> ChatResponse:
+        if not is_mock and memory_store.get_history(ctx.request.session_id):
+            # Live models occasionally repeat a greeting despite the conversation prompt.
+            name = (ctx.request.user_name or "").strip()
+            names = [re.escape(n) for n in (name, name.split()[0] if name else "") if n]
+            addressee = "|".join(names)
+            greeting = r"^(?:hello|hi|hey|good morning|good afternoon|good evening)"
+            if addressee:
+                greeting += rf"(?:\s+(?:{addressee}))?"
+            greeting += r"\s*[,!:.]\s*"
+            final_reply = re.sub(greeting, "", final_reply, count=1, flags=re.IGNORECASE).strip()
+            if not final_reply:
+                final_reply = "How can I help with your enquiry?"
         memory_store.add_message(ctx.request.session_id, "user", ctx.request.message, ctx.enquiry_id)
         memory_store.add_message(ctx.request.session_id, "assistant", final_reply, ctx.enquiry_id)
 

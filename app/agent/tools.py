@@ -192,7 +192,7 @@ class AgentToolbox:
         seen = set()
         deduped: List[Dict[str, Any]] = []
         for r in combined:
-            if (r.get("score") or 0) <= 0:
+            if (r.get("score") or 0) < 0.4:
                 continue
             key = (r.get("source"), r.get("section") or "", (r.get("excerpt") or r.get("text", ""))[:70])
             if key in seen:
@@ -209,8 +209,10 @@ class AgentToolbox:
                 "section": r.get("section"),
                 "score": r["score"],
                 "excerpt": r.get("excerpt") or r["text"][:240],
+                "text": r.get("text", ""),
             }
             for r in results
+            if (r.get("score") or 0) >= 0.4
         ]
         summary = f"Searched Knowledge Base for '{args.query[:60]}' ({len(snippets)} relevant snippet(s) retrieved)."
         return {"matches_found": len(snippets), "results": snippets}, summary

@@ -92,3 +92,26 @@ This log tracks all architectural decisions, code changes, security fixes, error
   - `/`, `/static/css/style.css?v=2.1`, `/static/js/app.js?v=2.1`, `/favicon.ico` → all `200 OK`
   - `/api/health?verify=true` → accurately reported `gemini_model: 'gemini-3.1-flash-lite'`, `gemini_connected: False`, `gemini_mode: 'gemini_error'` (`403 PERMISSION_DENIED` on leaked key), `email_mode: 'mock'`
   - Verified live `sales`, `support`, `billing`, and `multi` (`Complaint` + `Billing` + `escalate_to_human`) chats, SQLite persistence, and mock email logs.
+
+
+---
+
+## Phase 1–5 Audit, RAG Precision & Action-Summary Fixes (2026-12-24)
+
+### Findings from Audit
+1. `_tool_search_kb()` in `app/agent/tools.py` returned short 240-char `excerpt` fields without the full chunk `text`.
+2. `_local_search()` in `app/services/rag_service.py` used exact-word matching without light stemming or a minimum multi-token threshold, allowing weak single-word matches (e.g., `"warranty"` matching unrelated products) and missing stemmed policy queries.
+3. Duplicate `Verified System Actions:` blocks could appear if Gemini drafted its own summary block before `_apply_policy_guardrails()` appended the system-verified block.
+4. `data/knowledge_base/faq.txt` used `"Antigravity Enterprise Plan"` wording that slightly differed from `pricing_and_plans.txt`.
+
+### Fixes Applied
+- **`app/agent/tools.py`:** Added `"text": r.get("text", "")` to `_tool_search_kb()` results and raised minimum citation relevance filter to `0.4`.
+- **`app/services/rag_service.py`:** Added lightweight token stemming, expanded stopwords, raised chunk size (`220`, overlap `40`), required `score >= 0.4` and at least 2 matched stems for queries with `>= 3` content tokens, preventing irrelevant citations.
+- **`app/agent/support_agent.py`:** Updated `AGENT_SYSTEM_PROMPT` to read full `text` fields, answer warranty/FAQ/unknown questions directly without unnecessary tickets, provide full troubleshooting steps, and never author `Verified System Actions:` blocks. Added regex stripping in `_apply_policy_guardrails()` so `Verified System Actions:` appears at most once. Updated offline mock FAQ handling so unknown policy questions do not create tickets.
+- **`data/knowledge_base/faq.txt`:** Aligned Enterprise Plan description with `pricing_and_plans.txt`.
+- **`tests/test_pipeline.py`:** Added 6 new automated tests covering full chunk text, `ami_rag_test_policy.pdf`, unknown warranty, login troubleshooting, combined `Support + Billing`, duplicate action-summary stripping, FAQ consistency, and conversation context.
+
+### Actual Verification Results
+- `node --check app/static/js/app.js` → `JS syntax OK`
+- `.\.venv\Scripts\python.exe -m pytest -v` → **20 passed, 2 warnings in 3.31s**
+- Detailed results recorded in `docs/TEST_REPORT.md`.

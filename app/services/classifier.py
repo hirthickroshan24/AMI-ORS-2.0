@@ -1,5 +1,6 @@
 import json
 import logging
+import re
 from app.models import CategoryEnum, ClassificationResult, PriorityEnum, SentimentEnum
 from app.services.llm_client import llm_client
 
@@ -46,38 +47,51 @@ class EnquiryClassifier:
     """Classifies customer messages according to Customer Inquiry Policy v1.0."""
 
     @staticmethod
+    def _matches_any(text: str, keywords) -> bool:
+        return any(re.search(r"\b" + re.escape(k) + r"\b", text) for k in keywords)
+
+    @staticmethod
     def heuristic_classify(message: str) -> ClassificationResult:
         p_lower = message.lower()
         secondary = None
 
-        is_complaint = any(
-            k in p_lower
-            for k in [
+        is_complaint = EnquiryClassifier._matches_any(
+            p_lower,
+            [
                 "complaint", "angry", "terrible", "worst", "unacceptable",
-                "sue", "legal", "damaged", "disappointed", "unhappy", "manager",
-                "failing all", "ignored",
-            ]
+                "sue", "legal", "lawsuit", "damaged", "disappointed", "unhappy",
+                "manager", "failing all", "ignored",
+            ],
         )
-        is_billing = any(
-            k in p_lower
-            for k in [
+        is_billing = EnquiryClassifier._matches_any(
+            p_lower,
+            [
                 "invoice", "refund", "charge", "charged", "billing",
                 "receipt", "payment", "tax", "double charge", "charged twice",
-            ]
+            ],
         )
-        is_sales = any(
-            k in p_lower
-            for k in ["buy", "purchase", "pricing", "price", "cost", "enterprise", "quote", "demo", "sales", "license", "upgrade"]
+        is_sales = EnquiryClassifier._matches_any(
+            p_lower,
+            ["buy", "purchase", "pricing", "price", "cost", "enterprise", "quote", "demo", "sales", "license", "upgrade"],
         )
-        is_support = any(
-            k in p_lower
-            for k in ["help", "bug", "error", "broken", "issue", "support", "not working", "login", "log in", "log into", "timeout", "fix", "port"]
+        is_support = EnquiryClassifier._matches_any(
+            p_lower,
+            [
+                "help", "bug", "error", "broken", "support",
+                "not working", "login", "log in", "log into", "sign in", "signin",
+                "password", "forgot", "reset", "locked", "unlock", "2fa", "mfa",
+                "timeout", "fix", "port",
+            ],
         )
 
         # Precedence: Complaint > Support+Billing (factual dual issue) / Billing > Sales > Support > Other
         if is_complaint:
             cat = CategoryEnum.COMPLAINT
-            prio = PriorityEnum.URGENT if any(k in p_lower for k in ["sue", "legal", "manager", "immediately"]) else PriorityEnum.HIGH
+            prio = (
+                PriorityEnum.URGENT
+                if EnquiryClassifier._matches_any(p_lower, ["sue", "legal", "lawsuit", "manager", "immediately"])
+                else PriorityEnum.HIGH
+            )
             if is_billing:
                 secondary = CategoryEnum.BILLING.value
             elif is_support:
@@ -101,7 +115,7 @@ class EnquiryClassifier:
 
         escalation = (
             cat == CategoryEnum.COMPLAINT
-            or any(k in p_lower for k in ["manager", "human", "supervisor", "sue", "legal"])
+            or EnquiryClassifier._matches_any(p_lower, ["manager", "human", "supervisor", "sue", "legal", "lawsuit"])
         )
         return ClassificationResult(
             category=cat,

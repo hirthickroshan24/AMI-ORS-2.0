@@ -1,5 +1,9 @@
 # Environment & Secrets
 .env
+.env.*
+!.env.example
+api-keys.json
+secrets.json
 .env.local
 .env.*.local
 credentials.json
@@ -23,7 +27,21 @@ data/storage/*.db
 data/storage/*.sqlite
 data/storage/*.sqlite3
 data/storage/enquiries.json
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
 *.log
+*.tmp
+*.temp
+*.bak
+tmp/
+temp/
 
 # IDE & OS Files
 .vscode/

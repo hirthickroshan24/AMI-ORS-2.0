@@ -108,9 +108,14 @@ class GoogleSheetsService:
         }
 
     def list_all_enquiries(
-        self, limit: int = 100, category: Optional[str] = None, status: Optional[str] = None
+        self,
+        limit: int = 100,
+        category: Optional[str] = None,
+        status: Optional[str] = None,
+        search: Optional[str] = None,
+        offset: int = 0,
     ) -> List[Dict[str, Any]]:
-        return db_manager.list_enquiries(limit=limit, category=category, status=status)
+        return db_manager.list_enquiries(limit=limit, category=category, status=status, search=search, offset=offset)
 
     def test_connection(self) -> Dict[str, Any]:
         self.settings = get_settings()

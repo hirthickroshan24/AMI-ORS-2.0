@@ -84,8 +84,46 @@ class PineconeKnowledgeBaseTool:
     def __init__(self):
         self.settings = get_settings()
 
+    @staticmethod
+    def _stem_token(tok: str) -> str:
+        if len(tok) > 5 and tok.endswith("ies"):
+            return tok[:-3] + "y"
+        if len(tok) > 6 and tok.endswith("ment"):
+            return tok[:-4]
+        if len(tok) > 5 and tok.endswith("ing"):
+            return tok[:-3]
+        if len(tok) > 4 and tok.endswith("ed"):
+            return tok[:-2]
+        if len(tok) > 4 and tok.endswith("es"):
+            return tok[:-2]
+        if len(tok) > 3 and tok.endswith("s"):
+            return tok[:-1]
+        return tok
+
+    @staticmethod
+    def _query_stems(query: str) -> List[str]:
+        stopwords = {
+            "the", "is", "at", "which", "on", "a", "an", "and", "or", "to", "for",
+            "of", "in", "my", "i", "we", "me", "can", "you", "what", "how", "do",
+            "this", "that", "was", "have", "been", "with", "are", "our", "your",
+            "please", "tell", "need", "know", "does", "will", "would", "could",
+            "should", "about", "give", "question", "information", "details",
+            "explain", "there", "their", "they", "from", "when", "where", "under",
+            "policy", "policies",
+        }
+        raw = [t for t in re.findall(r"[a-z0-9]+", query.lower()) if len(t) > 2 and t not in stopwords]
+        if not raw:
+            raw = re.findall(r"[a-z0-9]+", query.lower())
+        return list(dict.fromkeys(PineconeKnowledgeBaseTool._stem_token(t) for t in raw))
+
     def search(self, query: str, top_k: int = 3) -> List[Dict[str, Any]]:
         self.settings = get_settings()
+        local_matches = self._local_search(query, top_k=top_k)
+
+        # Prefer current authoritative local KB when we already have a strong verified match
+        if local_matches and local_matches[0]["score"] >= 0.5:
+            return local_matches[:top_k]
+
         api_key = self.settings.PINECONE_API_KEY
         index_name = self.settings.PINECONE_INDEX_NAME
 
@@ -93,12 +131,21 @@ class PineconeKnowledgeBaseTool:
             try:
                 from pinecone import Pinecone
 
+                active_sources = {
+                    f.name
+                    for f in (BASE_DIR / "data" / "knowledge_base").iterdir()
+                    if f.is_file() and f.suffix.lower() in ALLOWED_KB_EXTENSIONS
+                }
+                active_sources.update(item["source"] for item in DEFAULT_BUILT_IN_KB)
+                q_stems = self._query_stems(query)
+                min_hits = 2 if len(q_stems) >= 3 else 1
+
                 pc = Pinecone(api_key=api_key)
                 existing_indexes = [idx.name for idx in pc.list_indexes()]
                 if index_name in existing_indexes:
                     index = pc.Index(index_name)
                     query_vector = llm_client.get_embedding(query, dimension=1024)
-                    res = index.query(vector=query_vector, top_k=top_k, include_metadata=True)
+                    res = index.query(vector=query_vector, top_k=top_k * 2, include_metadata=True)
 
                     matches = []
                     seen = set()
@@ -109,8 +156,19 @@ class PineconeKnowledgeBaseTool:
                         section = md.get("section")
                         page = md.get("page")
                         score = round(float(m.score), 3)
+
+                        # Reject stale sources not in current KB & require lexical grounding alongside vector score
+                        if not text or source not in active_sources or score < 0.6:
+                            continue
+                        chunk_stems = {
+                            self._stem_token(t)
+                            for t in re.findall(r"[a-z0-9]+", (text + " " + (section or "")).lower())
+                        }
+                        if sum(1 for s in q_stems if s in chunk_stems) < min_hits:
+                            continue
+
                         dedup_key = (source, section or "", text[:80])
-                        if not text or score <= 0.1 or dedup_key in seen:
+                        if dedup_key in seen:
                             continue
                         seen.add(dedup_key)
                         matches.append(
@@ -129,7 +187,7 @@ class PineconeKnowledgeBaseTool:
             except Exception as e:
                 logger.warning(f"Pinecone query error ({e}); falling back to local chunked KB search.")
 
-        return self._local_search(query, top_k=top_k)
+        return local_matches[:top_k]
 
     def _local_search(
         self, query: str, top_k: int = 3, kb_dir: Optional[Path] = None
@@ -145,7 +203,7 @@ class PineconeKnowledgeBaseTool:
                 continue
             try:
                 pages = ingestion_service.extract_pages_from_path(file_path)
-                chunks = ingestion_service.chunk_pages(pages, file_path.name, chunk_size=140, overlap=20)
+                chunks = ingestion_service.chunk_pages(pages, file_path.name, chunk_size=220, overlap=40)
                 for c in chunks:
                     candidate_chunks.append(
                         {
@@ -171,27 +229,56 @@ class PineconeKnowledgeBaseTool:
                 }
             )
 
-        # 3. Tokenized keyword + section weighting (ignores common stopwords)
+        # 3. Tokenized + lightly stemmed keyword & section weighting
+        def _stem(tok: str) -> str:
+            if len(tok) > 5 and tok.endswith("ies"):
+                return tok[:-3] + "y"
+            if len(tok) > 6 and tok.endswith("ment"):
+                return tok[:-4]
+            if len(tok) > 5 and tok.endswith("ing"):
+                return tok[:-3]
+            if len(tok) > 4 and tok.endswith("ed"):
+                return tok[:-2]
+            if len(tok) > 4 and tok.endswith("es"):
+                return tok[:-2]
+            if len(tok) > 3 and tok.endswith("s"):
+                return tok[:-1]
+            return tok
+
         stopwords = {
             "the", "is", "at", "which", "on", "a", "an", "and", "or", "to", "for",
             "of", "in", "my", "i", "we", "me", "can", "you", "what", "how", "do",
             "this", "that", "was", "have", "been", "with", "are", "our", "your",
+            "please", "tell", "need", "know", "does", "will", "would", "could",
+            "should", "about", "give", "question", "information", "details",
+            "explain", "there", "their", "they", "from", "when", "where", "under",
+            "policy", "policies",
         }
-        tokens = [t for t in re.findall(r"[a-z0-9]+", query.lower()) if len(t) > 2 and t not in stopwords]
-        if not tokens:
-            tokens = re.findall(r"[a-z0-9]+", query.lower())
+        raw_tokens = [t for t in re.findall(r"[a-z0-9]+", query.lower()) if len(t) > 2 and t not in stopwords]
+        if not raw_tokens:
+            raw_tokens = re.findall(r"[a-z0-9]+", query.lower())
+        stemmed_tokens = list(dict.fromkeys(_stem(t) for t in raw_tokens))
 
         scored: List[Dict[str, Any]] = []
         for chunk in candidate_chunks:
             text_lower = chunk["text"].lower()
             sec_lower = (chunk.get("section") or "").lower()
-            chunk_tokens = set(re.findall(r"[a-z0-9]+", text_lower + " " + sec_lower))
-            exact_hits = sum(1 for t in tokens if t in chunk_tokens)
-            section_bonus = sum(0.35 for t in tokens if sec_lower and t in sec_lower)
-            substring_hits = sum(0.4 for t in tokens if t not in chunk_tokens and t in text_lower)
-            raw_score = (exact_hits + section_bonus + substring_hits) / max(len(tokens), 1)
+            src_lower = chunk["source"].lower()
+            raw_chunk_tokens = set(re.findall(r"[a-z0-9]+", text_lower + " " + sec_lower + " " + src_lower))
+            chunk_stems = {_stem(t) for t in raw_chunk_tokens}
+            src_stems = {_stem(w) for w in re.findall(r"[a-z0-9]+", src_lower)}
+
+            exact_hits = sum(1 for t in stemmed_tokens if t in chunk_stems)
+            match_ratio = exact_hits / max(len(stemmed_tokens), 1)
+            source_hits = sum(1 for t in stemmed_tokens if t in src_stems)
+            section_stems = {_stem(w) for w in re.findall(r"[a-z0-9]+", sec_lower)} if sec_lower else set()
+            section_bonus = sum(0.35 for t in stemmed_tokens if t in section_stems)
+            substring_hits = sum(0.35 for t in stemmed_tokens if t not in chunk_stems and len(t) >= 4 and t in text_lower)
+            raw_score = (exact_hits + section_bonus + substring_hits) / max(len(stemmed_tokens), 1)
             score = round(min(raw_score, 1.0), 3)
-            if score <= 0.0:
+            # Filter out weak/irrelevant partial matches (e.g. single word matching an unrelated doc)
+            min_hits = 2 if len(stemmed_tokens) >= 3 else 1
+            if score < 0.4 or exact_hits < min_hits or (len(stemmed_tokens) == 2 and match_ratio < 0.6):
                 continue
 
             excerpt = chunk["text"][:240] + ("..." if len(chunk["text"]) > 240 else "")
@@ -199,6 +286,7 @@ class PineconeKnowledgeBaseTool:
                 {
                     "id": chunk["id"],
                     "score": score,
+                    "_rank": (score, source_hits, exact_hits),
                     "source": chunk["source"],
                     "page": chunk.get("page"),
                     "section": chunk.get("section"),
@@ -207,7 +295,9 @@ class PineconeKnowledgeBaseTool:
                 }
             )
 
-        scored.sort(key=lambda x: x["score"], reverse=True)
+        scored.sort(key=lambda x: x["_rank"], reverse=True)
+        for item in scored:
+            item.pop("_rank", None)
 
         # Deduplicate redundant chunks from same source + section/prefix
         deduped: List[Dict[str, Any]] = []

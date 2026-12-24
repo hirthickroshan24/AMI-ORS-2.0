@@ -1,4 +1,5 @@
 from enum import Enum
+import re
 from typing import Any, Dict, List, Optional
 from pydantic import BaseModel, Field, field_validator
 
@@ -42,6 +43,20 @@ class ChatRequest(BaseModel):
     session_id: str = Field(default="default-session", max_length=128, description="Conversation session ID")
     user_name: Optional[str] = Field(default="Guest User", max_length=120, description="Customer full name")
     user_email: Optional[str] = Field(default="guest@example.com", max_length=200, description="Customer email address")
+
+    @field_validator("user_name")
+    @classmethod
+    def validate_customer_name(cls, value: Optional[str]) -> str:
+        if not value or not value.strip():
+            raise ValueError("Customer name is required.")
+        return value.strip()
+
+    @field_validator("user_email")
+    @classmethod
+    def validate_customer_email(cls, value: Optional[str]) -> str:
+        if not value or not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", value.strip()):
+            raise ValueError("A valid customer email is required.")
+        return value.strip()
 
     @field_validator("message")
     @classmethod

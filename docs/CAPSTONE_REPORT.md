@@ -32,4 +32,4 @@ The project was upgraded into an **Autonomous Agentic AI Customer Support Platfo
 ## 4. Key Outcomes & Verification
 - **Security Hardened:** `.gitignore` added, `.env` and `__pycache__` untracked, XSS and path traversal remediated, email mode defaulted to `mock`.
 - **Honest Simulation Mode:** When `GEMINI_API_KEY` is unavailable or `OFFLINE_MOCK_MODE=True`, the system explicitly labels outputs `[OFFLINE MOCK SIMULATION]`.
-- **Automated Test Suite:** 11 isolated `pytest` tests verifying API endpoints, dynamic Gemini tool-calling loop, policy guardrails, SQLite escalation lifecycle, PDF search, and security defenses.
+- **Automated Test Suite:** 44 isolated `pytest` tests and 7 JavaScript regression tests passed in the final local run. Python reported two dependency deprecation warnings. Earlier results are recorded in `docs/TEST_REPORT.md`.

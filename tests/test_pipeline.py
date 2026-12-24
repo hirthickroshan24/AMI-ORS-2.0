@@ -68,7 +68,9 @@ def test_sqlite_persistence_and_escalation_lifecycle():
 
     resolved = db_manager.update_escalation(enriched.enquiry_id, "Resolved", "Verified by QA")
     assert resolved["status"] == "Resolved"
-    assert db_manager.get_enquiry(enriched.enquiry_id)["status"] == "Resolved"
+    updated_ticket = db_manager.get_enquiry(enriched.enquiry_id)
+    assert updated_ticket["status"] == "Resolved"
+    assert updated_ticket["priority"] == "High"
 
 
 def test_kb_policy_search_and_path_traversal_protection():
@@ -262,3 +264,266 @@ def test_guardrail_removes_misleading_action_claims(unsafe_reply):
     assert "No external email was sent" in guarded
     assert "refund has been approved" not in guarded.lower()
     assert ctx.tool_traces[-1].tool_output["misleading_claim_corrected"] is True
+
+
+def test_search_kb_tool_returns_full_chunk_text_and_filters_irrelevant():
+    from app.agent.tools import agent_toolbox
+
+    req = ChatRequest(
+        message="What is the Nimbus Desk Lamp warranty?",
+        session_id="s-kb-full",
+        user_name="QA",
+        user_email="qa@example.com",
+    )
+    ctx = AgentRunContext(req, execution_mode="mock_simulation")
+    out = agent_toolbox.execute_tool(
+        ctx,
+        "search_knowledge_base",
+        {"query": "Nimbus Desk Lamp replacement policy after review", "top_k": 3},
+        is_mock=True,
+    )
+    assert out["matches_found"] >= 2
+    # Full text field must be present in each tool result
+    assert all("text" in r and len(r["text"]) > 0 for r in out["results"])
+    assert any("5. Replacement Policy" in (r.get("section") or "") for r in out["results"])
+
+    # Unknown product warranty should NOT cite Nimbus Desk Lamp or unrelated docs
+    unknown = agent_toolbox.execute_tool(
+        ctx,
+        "search_knowledge_base",
+        {"query": "What is the warranty for the Galactic Toaster 9000?", "top_k": 3},
+        is_mock=True,
+    )
+    assert unknown["matches_found"] == 0
+    assert unknown["results"] == []
+
+
+def test_unknown_warranty_does_not_create_ticket():
+    res = support_agent.run(
+        ChatRequest(
+            message="What is the warranty for the Galactic Toaster 9000?",
+            session_id="s-unknown-warranty",
+            user_name="QA",
+            user_email="qa.unknown@example.com",
+        )
+    )
+    assert res.ticket_logged is False
+    assert res.retrieved_sources == []
+    assert "could not find" in res.reply.lower()
+    assert db_manager.lookup_customer_history(user_email="qa.unknown@example.com") == []
+
+
+def test_login_troubleshooting_retrieves_full_steps_and_no_unrelated_docs():
+    results = kb_tool._local_search("I cannot log into my account", top_k=3)
+    assert len(results) == 1
+    assert results[0]["source"] == "troubleshooting_guide.txt"
+    assert results[0]["section"] == "Login & Account Access Recovery"
+    assert "Forgot Password" in results[0]["text"]
+    assert "cache" in results[0]["text"].lower()
+
+
+def test_combined_support_and_billing_classification_consistency():
+    cls_res = classifier_service.classify(
+        "I cannot log into my account, and I was charged twice this month."
+    )
+    assert cls_res.category == CategoryEnum.SUPPORT
+    assert cls_res.secondary_category == CategoryEnum.BILLING.value
+
+    agent_res = support_agent.run(
+        ChatRequest(
+            message="I cannot log into my account, and I was charged twice this month.",
+            session_id="s-support-billing",
+            user_name="Sam",
+            user_email="sam.sb@example.com",
+        )
+    )
+    assert agent_res.ticket_logged is True
+    assert agent_res.category == CategoryEnum.SUPPORT
+    assert agent_res.secondary_category == CategoryEnum.BILLING.value
+    assert "Technical Support" in agent_res.routed_to
+    assert "Billing" in agent_res.routed_to
+    assert "Complaint" not in agent_res.routed_to
+    # Verified System Actions must appear exactly once
+    assert agent_res.reply.count("Verified System Actions:") == 1
+
+
+def test_guardrail_deduplicates_verified_system_actions():
+    from app.agent.tools import agent_toolbox
+
+    req = ChatRequest(message="Need billing help", user_name="QA", user_email="qa.dup@example.com")
+    ctx = AgentRunContext(req, execution_mode="mock_simulation")
+    agent_toolbox.execute_tool(
+        ctx,
+        "create_or_update_ticket",
+        {
+            "category": "Billing",
+            "priority": "Medium",
+            "sentiment": "Neutral",
+            "summary": "Billing question",
+            "reasoning": "Billing policy match",
+        },
+        is_mock=True,
+    )
+    draft_with_duplicate = (
+        "Here are your billing details.\n\n"
+        "**Verified System Actions:**\n"
+        "- Fake model-written bullet"
+    )
+    guarded = support_agent._apply_policy_guardrails(ctx, draft_with_duplicate, is_mock=True)
+    assert guarded.count("Verified System Actions:") == 1
+    assert "Fake model-written bullet" not in guarded
+    assert ctx.enquiry_id in guarded
+
+
+def test_enterprise_faq_consistency_and_conversation_context():
+    from app.services.rag_service import memory_store
+
+    results = kb_tool._local_search("What does the Enterprise plan include?", top_k=3)
+    sources = [r["source"] for r in results]
+    assert "pricing_and_plans.txt" in sources
+    assert "faq.txt" in sources
+    for r in results:
+        assert "99.99%" in r["text"]
+        assert "24/7 priority support" in r["text"]
+
+    # Verify SQLite conversation context persists across turns
+    memory_store.add_message("sess-ctx-check", "user", "My order is Nimbus Desk Lamp.")
+    memory_store.add_message("sess-ctx-check", "assistant", "Got it, Nimbus Desk Lamp noted.")
+    history = memory_store.format_history_prompt("sess-ctx-check")
+    assert "Nimbus Desk Lamp" in history
+
+
+def test_bug01_whole_word_sue_does_not_match_issue():
+    billing_issue = classifier_service.heuristic_classify("My name is Alex and I have a billing issue.")
+    assert billing_issue.category == CategoryEnum.BILLING
+    assert billing_issue.human_escalation_required is False
+
+    dual_issues = classifier_service.heuristic_classify("I have both billing and login issues.")
+    assert dual_issues.category == CategoryEnum.SUPPORT
+    assert dual_issues.secondary_category == CategoryEnum.BILLING.value
+    assert dual_issues.human_escalation_required is False
+
+    legal_threat = classifier_service.heuristic_classify("I will sue you for this terrible service.")
+    assert legal_threat.category == CategoryEnum.COMPLAINT
+    assert legal_threat.priority == PriorityEnum.URGENT
+    assert legal_threat.human_escalation_required is True
+
+
+def test_bug02_fallback_after_ticket_creation_does_not_duplicate_ticket(monkeypatch):
+    monkeypatch.setenv("OFFLINE_MOCK_MODE", "False")
+    monkeypatch.setenv("GEMINI_API_KEY", "test-dummy-key")
+
+    call_count = {"n": 0}
+
+    def fake_generate_content(model, contents, config):
+        call_count["n"] += 1
+        if call_count["n"] == 1:
+            parts = [
+                SimpleNamespace(
+                    function_call=SimpleNamespace(
+                        name="create_or_update_ticket",
+                        args={
+                            "category": "Support",
+                            "priority": "Medium",
+                            "sentiment": "Neutral",
+                            "confidence": 0.92,
+                            "summary": "Login problem",
+                            "reasoning": "Support login issue",
+                        },
+                    ),
+                    text=None,
+                )
+            ]
+            return SimpleNamespace(candidates=[SimpleNamespace(content=SimpleNamespace(role="model", parts=parts))])
+        raise RuntimeError("503 UNAVAILABLE simulated failure after ticket creation")
+
+    fake_client = SimpleNamespace(models=SimpleNamespace(generate_content=fake_generate_content))
+    from app.services.llm_client import llm_client
+    monkeypatch.setattr(llm_client, "get_genai_client", lambda: fake_client)
+
+    res = support_agent.run(
+        ChatRequest(
+            message="I cannot log into my account.",
+            session_id="s-bug02",
+            user_name="Pat",
+            user_email="pat.bug02@example.com",
+        )
+    )
+    assert res.is_mock is True
+    assert res.ticket_logged is True
+    stored = db_manager.lookup_customer_history(user_email="pat.bug02@example.com")
+    assert len(stored) == 1
+    assert stored[0]["enquiry_id"] == res.enquiry_id
+    assert stored[0]["execution_mode"] == "mock_simulation"
+
+
+def test_bug03_hybrid_search_prefers_current_kb_and_filters_irrelevant():
+    login_hits = kb_tool.search("I cannot log into my account", top_k=3)
+    assert login_hits and login_hits[0]["source"] == "troubleshooting_guide.txt"
+
+    refund_hits = kb_tool.search("What is your refund policy?", top_k=3)
+    assert refund_hits and refund_hits[0]["source"] == "refund_and_cancellation_policy.txt"
+
+    intl_hits = kb_tool.search("What is the international shipping policy?", top_k=3)
+    assert intl_hits == []
+
+
+def test_bug04_password_and_login_classify_as_support():
+    p_res = classifier_service.heuristic_classify("I forgot my password.")
+    assert p_res.category == CategoryEnum.SUPPORT
+
+    l_res = classifier_service.heuristic_classify("I cannot log in.")
+    assert l_res.category == CategoryEnum.SUPPORT
+
+
+def test_bug05_blocks_p2_10_unsupported_promise_but_keeps_verified_actions():
+    from app.agent.tools import agent_toolbox
+
+    req = ChatRequest(
+        message="Can you contact your manager?",
+        session_id="s-bug05",
+        user_name="QA",
+        user_email="qa.bug05@example.com",
+    )
+    ctx = AgentRunContext(req, execution_mode="gemini_agent")
+    agent_toolbox.execute_tool(
+        ctx,
+        "escalate_to_human",
+        {"reason": "Customer asked for manager", "urgency": "High"},
+        is_mock=False,
+    )
+    p2_10_reply = (
+        "I have escalated your request to our management team for review. "
+        "A representative will be notified of your request and will follow up with you regarding your concerns."
+    )
+    guarded = support_agent._apply_policy_guardrails(ctx, p2_10_reply, is_mock=False)
+    assert "will be notified" not in guarded.lower()
+    assert "follow up with you" not in guarded.lower()
+    assert "No external email was sent" in guarded
+    assert ctx.enquiry_id in guarded
+    assert "Pending Review" in guarded
+
+
+def test_bug06_offline_factual_policy_questions_do_not_create_tickets():
+    water_res = support_agent.run(
+        ChatRequest(
+            message="Is accidental water damage covered?",
+            session_id="s-bug06-water",
+            user_name="QA",
+            user_email="qa.water@example.com",
+        )
+    )
+    assert water_res.ticket_logged is False
+    assert "excludes accidental damage and water damage" in water_res.reply.lower()
+
+    ship_res = support_agent.run(
+        ChatRequest(
+            message="What is the international shipping policy?",
+            session_id="s-bug06-ship",
+            user_name="QA",
+            user_email="qa.ship@example.com",
+        )
+    )
+    assert ship_res.ticket_logged is False
+    assert ship_res.retrieved_sources == []
+    assert "could not find" in ship_res.reply.lower()

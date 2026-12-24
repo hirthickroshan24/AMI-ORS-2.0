@@ -4,7 +4,7 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>AMI-ORS 2.0 — Autonomous AI Customer Support</title>
-    <link rel="stylesheet" href="/static/css/style.css?v=2.2">
+    <link rel="stylesheet" href="/static/css/style.css?v=2.3">
 </head>
 <body>
     <div class="app-shell">
@@ -169,18 +169,23 @@
                             <div class="card-header">
                                 <div>
                                     <h3 class="card-title">Customer Support Chat</h3>
-                                    <p class="card-subtitle">Test single-intent, multi-intent, and repeat customer queries</p>
+                                    <p class="card-subtitle">Continue a conversation or start a new session</p>
                                 </div>
-                                <div style="display:flex; flex-wrap:wrap; gap:5px;">
+                                <button type="button" class="btn btn-secondary btn-sm" onclick="startNewChat()">New Chat</button>
+                            </div>
+                            <div class="sample-enquiries">
+                                <div class="field-label">Sample enquiries</div>
+                                <div class="sample-buttons">
                                     <button type="button" onclick="setSamplePrompt('sales')" class="preset-btn">Sales</button>
                                     <button type="button" onclick="setSamplePrompt('support')" class="preset-btn">Support</button>
                                     <button type="button" onclick="setSamplePrompt('billing')" class="preset-btn">Billing</button>
                                     <button type="button" onclick="setSamplePrompt('complaint')" class="preset-btn preset-complaint">Complaint</button>
                                     <button type="button" onclick="setSamplePrompt('multi')" class="preset-btn">Multi-Intent</button>
                                 </div>
+                                <p class="card-subtitle">Choose a sample to edit before sending.</p>
                             </div>
 
-                            <div id="chat-messages" class="chat-stream">
+                            <div id="chat-messages" class="chat-stream" role="log" aria-label="Conversation" aria-live="polite">
                                 <div class="chat-row">
                                     <div class="avatar is-agent">AI</div>
                                     <div class="bubble is-agent">
@@ -188,23 +193,24 @@
                                             <strong>AMI-ORS Support Agent</strong>
                                             <span class="pill pill-indigo">Ready</span>
                                         </div>
-                                        <div class="bubble-text">Welcome! Send a customer inquiry or click one of the sample buttons above. I will dynamically select tools to check history, search the knowledge base, route departments, and enforce policy guardrails.</div>
+                                        <div class="bubble-text">Welcome to customer support. How can I help you today?</div>
                                     </div>
                                 </div>
                             </div>
 
                             <form id="chat-form" onsubmit="handleChatSubmit(event)" class="chat-composer">
                                 <div class="composer-row">
-                                    <input id="chat-input" type="text" class="input" placeholder="Type a customer message..." required>
+                                    <input id="chat-input" type="text" class="input" placeholder="Type a customer message..." aria-label="Customer message" maxlength="4000" required>
                                     <button type="submit" id="chat-send-btn" class="btn btn-primary">Send</button>
                                 </div>
                                 <div class="customer-fields">
+                                    <div class="field-label">Customer details · editable demo defaults</div>
                                     <div class="inline-inputs">
-                                        <label>Name: <input id="user-name" type="text" value="Alex Rivera" class="inline-input"></label>
-                                        <label>Email: <input id="user-email" type="email" value="alex.rivera@example.com" class="inline-input" style="width:190px;"></label>
+                                        <label>Name: <input id="user-name" type="text" value="Alex Rivera" class="inline-input" maxlength="120" required oninput="this.setCustomValidity('')"></label>
+                                        <label>Email: <input id="user-email" type="email" value="alex.rivera@example.com" class="inline-input" maxlength="200" required></label>
                                     </div>
-                                    <span id="typing-indicator" hidden style="color:var(--blue); font-weight:600; display:inline-flex; align-items:center; gap:6px;">
-                                        <span class="spinner"></span> Running agent tools...
+                                    <span id="typing-indicator" hidden role="status" style="color:var(--blue); font-weight:600; display:inline-flex; align-items:center; gap:6px;">
+                                        <span class="spinner"></span> Preparing response...
                                     </span>
                                 </div>
                             </form>
@@ -258,7 +264,8 @@
                                 <h3 class="card-title">Stored Enquiries Ledger</h3>
                                 <p class="card-subtitle">Persistent SQLite ticket records with execution mode and trace audit</p>
                             </div>
-                            <div style="display:flex; gap:8px; align-items:center;">
+                            <div style="display:flex; flex-wrap:wrap; gap:8px; align-items:center;">
+                                <input id="enquiry-search-input" type="search" maxlength="200" oninput="debouncedLoadEnquiries()" onsearch="loadEnquiries()" placeholder="Search ID, name, email, or message..." class="input" style="width:260px;" aria-label="Search stored enquiries">
                                 <select id="enquiry-filter-category" onchange="loadEnquiries()" class="select" style="width:auto;">
                                     <option value="">All Categories</option>
                                     <option value="Sales">Sales</option>
@@ -469,6 +476,6 @@
         </div>
     </div>
 
-    <script src="/static/js/app.js?v=2.2"></script>
+    <script src="/static/js/app.js?v=2.7"></script>
 </body>
 </html>

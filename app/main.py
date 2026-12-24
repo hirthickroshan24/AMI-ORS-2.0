@@ -155,9 +155,11 @@ async def list_kb_files():
 async def get_enquiries(
     category: Optional[str] = Query(None),
     status: Optional[str] = Query(None),
+    search: Optional[str] = Query(None, max_length=200),
     limit: int = Query(100, ge=1, le=500),
+    offset: int = Query(0, ge=0),
 ):
-    return await run_in_threadpool(sheets_service.list_all_enquiries, limit, category, status)
+    return await run_in_threadpool(sheets_service.list_all_enquiries, limit, category, status, search, offset)
 
 
 @app.get("/api/enquiries/{enquiry_id}/traces")
