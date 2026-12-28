@@ -64,11 +64,20 @@ The following PowerShell commands run the Python suite with a temporary database
 .\.venv\Scripts\python.exe tests/run_isolated.py
 ```
 
+The latest isolated run (28 December 2026) passed **221 Python tests** (2 existing dependency deprecation warnings) and **16 JavaScript tests**.
+
 The pytest fixtures create a separate database and upload directory for each test. JavaScript regression tests use Node.js.
 
 ```powershell
 node --test tests/enquiry_search.test.cjs tests/chat_experience.test.cjs
 ```
+
+## Gemini Live vs. local fallback & known limitations
+
+- **Gemini Live** (`OFFLINE_MOCK_MODE=False` with `GEMINI_API_KEY`): uses `google-genai` function calling with bounded timeouts, pre-persistence guards for vague and purely informational questions, and runtime guardrails blocking unverified escalations or unsupported customer-history claims.
+- **Local fallback**: when Gemini experiences a recoverable failure (timeout, HTTP `503`/`504`, transport error) before a ticket is saved, deterministic policy logic returns grounded KB answers without creating tickets for informational questions, asks for clarification on clearly vague help requests, or logs/routes actionable enquiries with clearly labelled `Local fallback` status and simulated mock notifications.
+- **Mock email mode** (`EMAIL_MODE=mock`): simulates department notifications locally in SQLite and never claims real external emails were sent.
+- **Known limitations**: automated tests mock Gemini and use isolated temporary SQLite databases (no paid live API calls). Two dependency deprecation warnings (OpenTelemetry and Starlette `TestClient`) remain upstream.
 
 An optional browser smoke test uses Chrome or Edge and a temporary database.
 

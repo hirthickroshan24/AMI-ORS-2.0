@@ -7,6 +7,7 @@ function createChatSessionId() {
 let sessionId = createChatSessionId();
 let chatRequestVersion = 0;
 let chatPending = false;
+const pendingSubmissions = new Map();
 const nodesList = [
     "trigger_chat", "classify_enquiry", "edit_fields", "store_enquiry",
     "email_notification", "route_by_category", "generate_reply", "chat_reply"
@@ -111,6 +112,7 @@ function renderSafeMarkdown(rawText) {
 }
 
 document.addEventListener("DOMContentLoaded", () => {
+    bindQuickQueries();
     refreshHealthBanner(false);
     refreshEscalationBadge();
     document.addEventListener("keydown", (e) => {
@@ -133,6 +135,7 @@ async function refreshHealthBanner(forceVerify = false) {
         const res = await fetch(forceVerify ? "/api/health?verify=true" : "/api/health");
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const h = await res.json();
+        if (Number.isFinite(h.chat_timeout_ms) && h.chat_timeout_ms > 0) chatTimeoutMs = h.chat_timeout_ms;
 
         const modelName = h.gemini_model || "gemini-2.5-flash";
         if (sidebarModel) sidebarModel.textContent = modelName;
@@ -143,6 +146,10 @@ async function refreshHealthBanner(forceVerify = false) {
             modePill.className = "status-pill is-live";
             modeText.textContent = `Gemini Live • ${modelName}`;
             modePill.title = h.gemini_status_message || "Connected to Google Gemini";
+        } else if (h.gemini_mode === "gemini_configured") {
+            modePill.className = "status-pill is-info";
+            modeText.textContent = `Gemini configured • ${modelName}`;
+            modePill.title = h.gemini_status_message;
         } else {
             modePill.className = "status-pill is-mock";
             const reasonTag = h.gemini_mode === "gemini_error" ? "API Unavailable" : "Offline Mock";
@@ -158,14 +165,39 @@ async function refreshHealthBanner(forceVerify = false) {
     }
 }
 
+// Retry only read requests when the browser cannot reach the server.
+async function fetchDashboardResource(url) {
+    const delays = [250, 750];
+    for (let attempt = 0; ; attempt++) {
+        try {
+            return await fetch(url);
+        } catch (err) {
+            if (!(err instanceof TypeError)) throw err;
+            if (attempt >= delays.length) {
+                throw new Error("Cannot reach the application server. Check that it is running and refresh.");
+            }
+            await new Promise(resolve => setTimeout(resolve, delays[attempt]));
+        }
+    }
+}
+
 async function refreshEscalationBadge() {
+    const badge = document.getElementById("escalation-count-badge");
     try {
-        const res = await fetch("/api/escalations?status=Pending%20Review");
-        if (!res.ok) return;
+        const res = await fetchDashboardResource("/api/escalations?status=Pending%20Review");
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const list = await res.json();
-        const badge = document.getElementById("escalation-count-badge");
-        if (badge) badge.textContent = Array.isArray(list) ? String(list.length) : "0";
-    } catch (_) {}
+        if (!Array.isArray(list)) throw new Error("Invalid escalation response");
+        if (badge) {
+            badge.textContent = String(list.length);
+            badge.title = "Pending review";
+        }
+    } catch (err) {
+        if (badge) {
+            badge.textContent = "—";
+            badge.title = `Escalation count unavailable: ${err.message}`;
+        }
+    }
 }
 
 function switchTab(tabId) {
@@ -187,17 +219,38 @@ function switchTab(tabId) {
     if (tabId === "settings") loadSettingsIntoForm();
 }
 
-function setSamplePrompt(type) {
+function setSamplePrompt(type, focus = true) {
     const input = document.getElementById("chat-input");
     const prompts = {
-        sales: "Hi, we are looking to upgrade to the Enterprise plan for 75 team members. What is your custom pricing and SLA?",
-        support: "Our team can’t access the dashboard after signing in. Can you help us troubleshoot the issue?",
-        billing: "Could you send a copy of our latest tax invoice and verify a double charge on our subscription?",
-        complaint: "This service has been failing all morning and my previous ticket was ignored. I want to speak to a manager immediately!",
-        multi: "I can’t access our account, and our latest invoice shows two charges for the same subscription. Could you help with access and review the duplicate charge?"
+        sales: "Show me your pricing plans.",
+        support: "My dashboard is slow.",
+        billing: "I was charged twice.",
+        complaint: "I want to speak to a manager.",
+        multi: "I cannot log in and I was charged twice."
     };
+    if (!Object.hasOwn(prompts, type)) return false;
     input.value = prompts[type] || "";
-    input.focus();
+    if (focus) input.focus();
+    return true;
+}
+
+let quickQueriesBound = false;
+function bindQuickQueries() {
+    const container = document.getElementById("quick-queries");
+    if (!container || quickQueriesBound) return;
+    quickQueriesBound = true;
+    container.addEventListener("click", event => {
+        const button = event.target.closest("button[data-sample]");
+        if (!button || !container.contains(button) || event.detail > 1 || chatPending) return;
+        if (setSamplePrompt(button.dataset.sample, false)) {
+            document.getElementById("chat-form").requestSubmit();
+        }
+    });
+}
+
+function setQuickQueriesDisabled(disabled) {
+    const container = document.getElementById("quick-queries");
+    if (container) container.querySelectorAll("button[data-sample]").forEach(button => { button.disabled = disabled; });
 }
 
 function startNewChat() {
@@ -205,6 +258,8 @@ function startNewChat() {
     chatRequestVersion++;
     sessionId = createChatSessionId();
     chatPending = false;
+    pendingSubmissions.clear();
+    setQuickQueriesDisabled(false);
     document.getElementById("chat-messages").innerHTML = "";
     document.getElementById("chat-input").value = "";
     document.getElementById("chat-send-btn").disabled = false;
@@ -236,6 +291,9 @@ function resetPipelineNodes() {
     });
 }
 
+// Until health settings arrive, allow the maximum configured agent deadline plus recovery time.
+let chatTimeoutMs = 210000;
+
 async function handleChatSubmit(e) {
     e.preventDefault();
     if (chatPending) return;
@@ -246,10 +304,14 @@ async function handleChatSubmit(e) {
 
     const userName = document.getElementById("user-name").value.trim();
     const userEmail = document.getElementById("user-email").value.trim();
+    const submissionKey = JSON.stringify([sessionId, userName, userEmail, msg]);
+    const isRetry = pendingSubmissions.has(submissionKey);
+    if (!isRetry) pendingSubmissions.set(submissionKey, createChatSessionId());
+    const submissionId = pendingSubmissions.get(submissionKey);
     const requestVersion = ++chatRequestVersion;
     chatPending = true;
 
-    appendChatMessage("user", userName, msg);
+    if (!isRetry) appendChatMessage("user", userName, msg);
     input.value = "";
 
     resetPipelineNodes();
@@ -257,15 +319,20 @@ async function handleChatSubmit(e) {
     const sendBtn = document.getElementById("chat-send-btn");
     typingEl.hidden = false;
     sendBtn.disabled = true;
+    setQuickQueriesDisabled(true);
     document.getElementById("pipeline-status-text").textContent = "Agent evaluating tools & corporate policy...";
     document.getElementById("node-trigger_chat").classList.add("node-running");
     document.getElementById("badge-trigger_chat").textContent = "RUNNING";
 
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), chatTimeoutMs);
     try {
         const response = await fetch("/api/chat", {
             method: "POST",
+            signal: controller.signal,
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({
+                  request_id: submissionId,
                 message: msg,
                 session_id: sessionId,
                 user_name: userName,
@@ -276,27 +343,36 @@ async function handleChatSubmit(e) {
 
         if (!response.ok) {
             let errMsg = `HTTP ${response.status}`;
+            let recovery = null;
             try {
                 const err = await response.json();
                 errMsg = err.detail || err.message || errMsg;
+                if (err.recoverable) recovery = err;
             } catch (_) {}
-            throw new Error(errMsg);
+            throw Object.assign(new Error(errMsg), { recovery });
         }
 
         const data = await response.json();
         if (requestVersion !== chatRequestVersion) return;
+          pendingSubmissions.delete(submissionKey);
         updatePipelineNodes(data.pipeline_trace || []);
-        renderAgentTimeline(data.agent_steps || [], data.is_mock);
+        renderAgentTimeline(data.agent_steps || [], data.is_mock, data.execution_mode);
 
-        document.getElementById("trace-enquiry-id").textContent = data.ticket_logged ? data.enquiry_id : "DIRECT KB";
+        const localGreeting = data.execution_mode === "local_greeting";
+        const timeoutFallback = data.execution_mode === "local_timeout_fallback";
+        const localFallback = data.execution_mode === "local_fallback";
+        const actionConfirmation = data.execution_mode === "local_action_confirmation";
+        const partialConfirmation = (actionConfirmation || localFallback) && (data.agent_steps || []).some(
+            step => step.tool_name === "local_action_confirmation" && step.tool_output?.partial);
+        document.getElementById("trace-enquiry-id").textContent = data.ticket_logged ? data.enquiry_id : localGreeting ? "DIRECT REPLY" : "DIRECT KB";
         const totalMs = (data.agent_steps || []).reduce((a, c) => a + (c.duration_ms || 0), 0).toFixed(0);
-        const modeTag = data.is_mock ? "OFFLINE MOCK" : "GEMINI LIVE";
+        const modeTag = partialConfirmation ? "PARTIAL ACTION CONFIRMATION" : localFallback ? "LOCAL FALLBACK" : actionConfirmation ? "CONFIRMED ACTIONS" : timeoutFallback ? "LOCAL TIMEOUT FALLBACK" : localGreeting ? "LOCAL GREETING" : data.is_mock ? "OFFLINE MOCK" : "GEMINI LIVE";
         document.getElementById("pipeline-status-text").textContent =
             `${modeTag} • ${data.agent_steps.length} steps in ${totalMs}ms • ${data.routed_to}`;
 
         appendChatMessage(
             "assistant",
-            data.is_mock ? "Support Agent (Offline Mock)" : "Gemini Support Agent",
+            partialConfirmation ? "Support Agent (Partial Action Confirmation)" : localFallback ? "Support Agent (Local Fallback)" : actionConfirmation ? "Support Agent (Action Confirmation)" : timeoutFallback ? "Support Agent (Local Timeout Fallback)" : localGreeting ? "Support Agent" : data.is_mock ? "Support Agent (Offline Mock)" : "Gemini Support Agent",
             data.reply,
             data
         );
@@ -304,13 +380,30 @@ async function handleChatSubmit(e) {
         refreshHealthBanner(false);
     } catch (err) {
         if (requestVersion !== chatRequestVersion) return;
-        appendChatMessage("assistant", "System Error", `Unable to process request: ${err.message}`);
-        document.getElementById("pipeline-status-text").textContent = "Request failed";
+        if (!input.value) input.value = msg;
+        const recovery = err.recovery;
+        const connectionLost = err.name === "AbortError" || err instanceof TypeError;
+        if (recovery || connectionLost) {
+            const state = recovery?.submission_state || "unknown";
+            const reason = recovery?.reason === "timeout" || err.name === "AbortError" ? "The live service timed out." : "The request could not be completed.";
+            const status = state === "not_saved" ? "No ticket was saved. You can retry this submission."
+                : state === "saved" && recovery.ticket_id ? `Ticket ${recovery.ticket_id} was saved. Check Stored Enquiries for its current status.`
+                : "Ticket status could not be confirmed. Check Stored Enquiries or retry this same submission.";
+            const reference = recovery?.diagnostic_reference ? `\nDiagnostic reference ${recovery.diagnostic_reference}.` : "";
+            const timeoutState = recovery?.reason === "timeout" || err.name === "AbortError";
+            appendChatMessage("assistant", timeoutState ? "Recoverable Timeout" : "Recoverable Request", reason + " " + status + reference, { recovery: true });
+            document.getElementById("pipeline-status-text").textContent = timeoutState ? "Recoverable timeout" : "Request awaiting retry or review";
+        } else {
+            appendChatMessage("assistant", "System Error", `Unable to process request: ${err.message}`);
+            document.getElementById("pipeline-status-text").textContent = "Request failed";
+        }
     } finally {
+        clearTimeout(timeout);
         if (requestVersion === chatRequestVersion) {
             chatPending = false;
             typingEl.hidden = true;
             sendBtn.disabled = false;
+            setQuickQueriesDisabled(false);
         }
     }
 }
@@ -334,16 +427,20 @@ function updatePipelineNodes(traces) {
     });
 }
 
-function renderAgentTimeline(steps, isMock) {
-    document.getElementById("trace-container").innerHTML = renderStepsHtml(steps, isMock);
+function renderAgentTimeline(steps, isMock, executionMode) {
+    document.getElementById("trace-container").innerHTML = renderStepsHtml(steps, isMock, executionMode);
 }
 
-function renderStepsHtml(steps, isMock) {
+function renderStepsHtml(steps, isMock, executionMode) {
     if (!steps || steps.length === 0) {
         return `<div class="empty-box">No tool executions recorded for this interaction.</div>`;
     }
 
-    const banner = isMock
+    const banner = executionMode === "local_action_confirmation"
+        ? `<div class="mode-banner is-mock"><strong>Local action confirmation:</strong> Saved actions were checked without another Gemini response.</div>`
+        : executionMode === "local_fallback"
+        ? `<div class="mode-banner is-mock"><strong>Local fallback:</strong> Local policy and knowledge tools handled a temporary live-service failure.</div>`
+        : isMock
         ? `<div class="mode-banner is-mock"><strong>Offline Mock Simulation:</strong> Executed deterministic local simulation because live Gemini API is unavailable or mock mode is enabled.</div>`
         : `<div class="mode-banner is-live"><strong>Live Gemini Agent:</strong> Tools were selected dynamically via the <code>google-genai</code> SDK.</div>`;
 
@@ -415,7 +512,17 @@ function appendChatMessage(role, sender, text, meta = null) {
         if (meta.human_escalation_required) {
             pillsHtml += `<span class="pill pill-complaint">HITL Escalated</span>`;
         }
-        pillsHtml += meta.is_mock
+        const partial = ["local_action_confirmation", "local_fallback"].includes(meta.execution_mode) && (meta.agent_steps || []).some(
+            step => step.tool_name === "local_action_confirmation" && step.tool_output?.partial);
+        pillsHtml += meta.execution_mode === "local_action_confirmation"
+            ? `<span class="pill pill-warning">${partial ? "Partial action confirmation" : "Confirmed actions"}</span>`
+            : meta.execution_mode === "local_fallback"
+            ? `<span class="pill pill-warning">${partial ? "Partial action confirmation" : "Local fallback"}</span>`
+            : meta.execution_mode === "local_timeout_fallback"
+            ? `<span class="pill pill-warning">Local timeout fallback</span>`
+            : meta.execution_mode === "local_greeting"
+            ? `<span class="pill pill-indigo">Local greeting</span>`
+            : meta.is_mock
             ? `<span class="pill pill-mock">Mock Simulation</span>`
             : `<span class="pill pill-teal">Gemini Live</span>`;
 
@@ -464,6 +571,7 @@ function appendChatMessage(role, sender, text, meta = null) {
                 <div style="display:flex; flex-wrap:wrap; gap:4px;">${pillsHtml}</div>
             </div>
             <div class="bubble-text">${renderedBody}</div>
+            ${meta?.recovery ? '<button type="button" class="btn btn-secondary btn-sm" onclick="switchTab(\'enquiries\')">Open Stored Enquiries</button>' : ""}
             ${metaFactsHtml}
             ${citationsHtml}
         </div>
@@ -480,7 +588,7 @@ async function loadEscalations() {
 
     try {
         const url = statusFilter ? `/api/escalations?status=${encodeURIComponent(statusFilter)}` : "/api/escalations";
-        const res = await fetch(url);
+        const res = await fetchDashboardResource(url);
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const list = await res.json();
         refreshEscalationBadge();
@@ -569,7 +677,7 @@ async function loadEnquiries() {
         const list = [];
         while (true) {
             if (list.length) params.set("offset", String(list.length));
-            const res = await fetch(`/api/enquiries?${params.toString()}`);
+            const res = await fetchDashboardResource(`/api/enquiries?${params.toString()}`);
             if (!res.ok) throw new Error(`HTTP ${res.status}`);
             const page = await res.json();
             if (version !== enquiryLoadVersion) return;
@@ -588,6 +696,7 @@ async function loadEnquiries() {
         tbody.innerHTML = list.map(e => {
             const modeBadge = e.execution_mode === "mock_simulation"
                 ? `<span class="pill pill-mock">Mock</span>`
+                : e.execution_mode === "local_fallback" ? `<span class="pill pill-warning">Local fallback</span>`
                 : `<span class="pill pill-teal">Gemini</span>`;
 
             const secBadge = e.secondary_category
@@ -626,11 +735,11 @@ async function viewStoredTrace(enquiryId) {
     modal.hidden = false;
 
     try {
-        const res = await fetch(`/api/enquiries/${encodeURIComponent(enquiryId)}/traces`);
+        const res = await fetchDashboardResource(`/api/enquiries/${encodeURIComponent(enquiryId)}/traces`);
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const data = await res.json();
         const isMock = data.enquiry && data.enquiry.execution_mode === "mock_simulation";
-        body.innerHTML = renderStepsHtml(data.agent_steps || [], isMock);
+        body.innerHTML = renderStepsHtml(data.agent_steps || [], isMock, data.enquiry?.execution_mode);
     } catch (err) {
         body.innerHTML = `<div class="alert-banner alert-error">Error loading trace: ${escapeHtml(err.message)}</div>`;
     }

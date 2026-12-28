@@ -70,6 +70,13 @@ class LLMClient:
                 "message": self._cached_message,
             }
 
+        if not force_check:
+            return {
+                "connected": False,
+                "mode": "gemini_configured",
+                "model": model_name,
+                "message": "Configured; awaiting a successful request or an explicit connection check.",
+            }
         res = self.test_connection()
         self.record_runtime_status(res["connected"], res["message"])
         return {
@@ -81,10 +88,17 @@ class LLMClient:
 
     def get_genai_client(self):
         from google import genai
+        from google.genai import types
         self.settings = get_settings()
         if not self.settings.GEMINI_API_KEY:
             raise ValueError("GEMINI_API_KEY is not configured.")
-        return genai.Client(api_key=self.settings.GEMINI_API_KEY.strip())
+        return genai.Client(
+            api_key=self.settings.GEMINI_API_KEY.strip(),
+            http_options=types.HttpOptions(
+                timeout=self.settings.GEMINI_TIMEOUT_SECONDS * 1000,
+                retry_options=types.HttpRetryOptions(attempts=1),
+            ),
+        )
 
     def get_completion(
         self,

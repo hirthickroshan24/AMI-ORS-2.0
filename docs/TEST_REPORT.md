@@ -1,3 +1,96 @@
+# Local fallback validation
+
+The complete isolated Python suite passed **145 tests** with **2 dependency
+deprecation warnings**. The JavaScript suite passed **16 tests**.
+`git diff --check` passed. Edge smoke checks passed in offline mock, simulated
+timeout fallback, and simulated live complaint modes, using temporary SQLite.
+The fallback run checked the five quick enquiries and restart persistence.
+No paid Gemini requests or external deliveries were made.
+
+The tests cover 429, 503, 504, connection/read timeouts, deadlines, saved-action
+recovery, support, billing, manager complaints, sales knowledge citations,
+multi-intent routing, ambiguous requests, concurrent submissions, replay,
+notification failures and accurate UI labels. The SDK transport is mocked.
+An initial complaint browser run exposed that the short manager prompt was not
+recognized by the live manager workflow. The workflow now recognizes an explicit
+manager request and records routing and review before confirming it. The rerun
+passed.
+
+References `4cf9f1de758c`, `f63e74fda3d5` and `a5c4c97c89de` were absent
+from available project log files. Read-only database inspection cannot establish
+which historical failure occurred at which stage. The original live exceptions
+remain unconfirmed. Genuine Gemini latency was not tested.
+
+Commands from the project directory
+
+    .\.venv\Scripts\python.exe tests/run_isolated.py
+    node --test tests/*.test.cjs
+    .\.venv\Scripts\python.exe tests/browser_search_smoke.py --fallback
+    .\.venv\Scripts\python.exe tests/browser_search_smoke.py --complaint
+    git diff --check
+
+## Previous reliability validation
+
+### Timeout and quick-enquiry changes
+
+The complete isolated Python suite passed **119 tests** with **2 dependency
+deprecation warnings**. The JavaScript suite passed **15 tests**. The Edge
+headless dashboard smoke test passed using temporary SQLite and offline mock
+integrations. It exercised the five quick enquiries, repeated clicks, New Chat,
+search, traces, the escalation count, a narrow layout and restart persistence
+of 8 enquiries and 2 escalations. Edge initially failed to start inside the
+sandbox because its crash process could not launch. The local smoke test passed
+when run outside that sandbox. No paid Gemini request was made.
+
+New tests cover pre-save 429, 503, 504 and connection/read timeouts, elapsed
+deadlines, retrieval errors, empty model responses, partial and completed actions, unknown database
+status, same-ID retry and replay. The SDK transport and model responses in these
+tests are mocked. Existing tests also cover multi-intent routing, notification
+outcomes, escalation and duplicate prevention.
+
+The reported reference `f7eae3354f34` was not found in available local logs.
+The exact reported message had no matching enquiry in the original database
+when queried read-only. Its historical failure stage remains unknown. A separate
+deadline exit after a ticket write was reproduced and now reconciles saved
+actions without repeating them. Live Gemini latency and delivery remain untested.
+
+Commands from the project directory
+
+    .\.venv\Scripts\python.exe tests/run_isolated.py
+    node --test tests/*.test.cjs
+    .\.venv\Scripts\python.exe tests/browser_search_smoke.py
+    git diff --check
+
+Earlier validation results follow.
+
+### Earlier reliability run
+
+The isolated Python suite passed 104 tests with two dependency deprecation
+warnings. The JavaScript suite passed 13 tests. Git diff formatting passed.
+No paid Gemini calls or live integrations were used in these tests.
+
+Commands from the project directory
+
+    .\.venv\Scripts\python.exe tests/run_isolated.py
+    node --test tests/*.test.cjs
+    git diff --check
+
+The mocked SDK HTTP transport covers 504, 503 and 429 before and after
+persistence, successful generation, incomplete routing, failed notification,
+recorded and failed human review, multiple intents, citation retention,
+repeated tool calls and submission replay. The frontend test checks the local
+confirmation label and restored controls. Tests use isolated SQLite storage.
+
+The reported 537ce2f264b7 log sequence establishes a 504 after persistence
+and routing. Its ticket is present with Technical Support routing in the
+original database, inspected read-only. The original diagnostic log files
+were not available locally. The support ticket referenced in the request
+was saved without confirmed routing. Other reported failures cannot be
+assigned the same cause without their diagnostic logs.
+
+Live Gemini latency, real delivery and external integrations remain unverified.
+The historical results below describe earlier runs.
+
 # Test report ? current verification
 
 On 24 December 2026, the isolated Python suite passed 44 tests with two dependency deprecation warnings. The JavaScript regression suite passed 7 tests. These suites were run in the preceding session and no application code changed afterward. Live integrations were not exercised.

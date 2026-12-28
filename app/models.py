@@ -39,6 +39,7 @@ class EscalationStatusEnum(str, Enum):
 
 
 class ChatRequest(BaseModel):
+    request_id: Optional[str] = Field(default=None, min_length=8, max_length=80, pattern=r"^[A-Za-z0-9-]+$")
     message: str = Field(..., min_length=1, max_length=4000, description="Customer chat message")
     session_id: str = Field(default="default-session", max_length=128, description="Conversation session ID")
     user_name: Optional[str] = Field(default="Guest User", max_length=120, description="Customer full name")

@@ -2,13 +2,15 @@ import logging
 from typing import Any, Dict, Optional
 from fastapi import FastAPI, File, Form, Header, HTTPException, Query, Request, UploadFile
 from fastapi.concurrency import run_in_threadpool
+from fastapi.exceptions import ResponseValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import HTMLResponse, Response
+from fastapi.responses import HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel
 
 from app.agent import support_agent
+from app.agent.support_agent import AgentServiceError
 from app.config import BASE_DIR, get_settings, settings
 from app.database import db_manager
 from app.models import (
@@ -24,6 +26,7 @@ from app.services import (
     notification_service,
     sheets_service,
 )
+from app.timing import diagnostic_id, diagnostic_scope, log_failure, mark_progress, timed_stage
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -98,15 +101,78 @@ async def health_check(verify: bool = Query(False)):
         "gemini_status_message": gemini_status["message"],
         "live_gemini_configured": gemini_status["connected"],
         "offline_mock_mode": curr.OFFLINE_MOCK_MODE,
+        "chat_timeout_ms": max(75000, (curr.AGENT_MAX_SECONDS + 30) * 1000),
         "email_mode": (curr.EMAIL_MODE or "mock").lower(),
         "database": "sqlite",
+        "database_file": db_manager.db_path.name,
+        "database_is_default": db_manager.db_path.resolve() == (BASE_DIR / "data/storage/ami_ors.db").resolve(),
     }
 
 
+@app.exception_handler(ResponseValidationError)
+async def response_validation_failure(request: Request, exc: ResponseValidationError):
+    with diagnostic_scope(getattr(request.state, "diagnostic_reference", None)):
+        ticket = getattr(request.state, "saved_ticket", None)
+        escalated = getattr(request.state, "saved_escalation", False)
+        mark_progress(ticket_saved=bool(ticket), escalation_saved=escalated, response_constructed=True)
+        log_failure("http.response_validation", exc)
+        detail = "The response could not be returned."
+        if ticket:
+            detail += f" Ticket {ticket} was saved. Check Stored Enquiries before retrying."
+        detail += f" Diagnostic reference {diagnostic_id()}."
+        return JSONResponse(status_code=500, content={"detail": detail})
+
+
 @app.post("/api/chat", response_model=ChatResponse)
-async def process_chat(req: ChatRequest):
+async def process_chat(req: ChatRequest, request: Request):
     """Runs the Autonomous Support Agent with dynamic tool calling, RAG, and policy guardrails."""
-    return await run_in_threadpool(support_agent.run, req)
+    try:
+        with diagnostic_scope(), timed_stage("http.chat"):
+            request.state.diagnostic_reference = diagnostic_id()
+            result = await run_in_threadpool(support_agent.run, req)
+            request.state.saved_ticket = result.enquiry_id if result.ticket_logged else None
+            request.state.saved_escalation = result.human_escalation_required
+            return result
+    except AgentServiceError as exc:
+        if exc.kind == "not_configured":
+            raise HTTPException(status_code=503, detail="Gemini is unavailable in the current configuration. Check Settings or explicitly enable Offline Mock Mode.") from None
+        if exc.kind == "conflict":
+            raise HTTPException(status_code=409, detail="This submission ID was already used for a different request.") from None
+        if exc.kind == "running":
+            return JSONResponse(status_code=409, content={
+                "detail": "This submission is still running or awaiting review. Check Stored Enquiries before starting another.",
+                "recoverable": True, "submission_state": "unknown", "diagnostic_reference": exc.diagnostic_id,
+            })
+        if exc.kind == "saved":
+            return JSONResponse(status_code=409, content={
+                "detail": "This submission already has a saved ticket. Check Stored Enquiries before retrying.",
+                "recoverable": True, "submission_state": "saved", "ticket_id": exc.ticket_id,
+                "diagnostic_reference": exc.diagnostic_id, "reason": "saved",
+            })
+        detail = {
+            "quota": "Gemini reported a quota or rate limit.",
+            "service_unavailable": "The live service is temporarily unavailable.",
+            "connection": "The live service connection failed.",
+            "access": "Gemini rejected access to the configured service.",
+            "model_request": "Gemini rejected the model or request configuration.",
+            "step_limit": "The live agent reached its processing step limit.",
+            "empty_response": "Gemini returned no usable response.",
+            "ticket_action": "The live agent could not confirm the requested ticket action.",
+        }.get(exc.kind, "The live agent timed out." if exc.timed_out else "The live agent could not complete the response.")
+        if exc.ticket_id:
+            detail += (f" Ticket {exc.ticket_id} was saved and queued for human review." if exc.escalation_saved
+                       else f" Ticket {exc.ticket_id} was saved.")
+            detail += " Check Stored Enquiries before retrying."
+        else:
+            detail += " Check Stored Enquiries before retrying."
+        detail += f" Diagnostic reference {exc.diagnostic_id}."
+        if exc.timed_out or exc.kind in ("quota", "service_unavailable", "connection", "empty_response", "step_limit"):
+            return JSONResponse(status_code=409 if exc.kind == "saved" else (504 if exc.timed_out else 503), content={
+                "detail": detail, "recoverable": True, "submission_state": exc.submission_state,
+                "ticket_id": exc.ticket_id, "diagnostic_reference": exc.diagnostic_id,
+                "reason": "timeout" if exc.timed_out else exc.kind,
+            })
+        raise HTTPException(status_code=409 if exc.kind == "saved" else (504 if exc.timed_out else 503), detail=detail) from None
 
 
 @app.post("/api/ingest", response_model=IngestResponse)

@@ -14,6 +14,7 @@ class CategoryRouter:
         enquiry: EnrichedEnquiry,
         departments: List[CategoryEnum] = None,
         summary: str = None,
+        simulate: bool = False,
     ) -> Dict[str, Any]:
         target_depts = departments or [enquiry.category]
         # Deduplicate preserving order
@@ -30,7 +31,10 @@ class CategoryRouter:
                 )
                 continue
 
-            res = notification_service.notify_department(dept, enquiry, custom_summary=summary)
+            if simulate:
+                res = notification_service.notify_department(dept, enquiry, custom_summary=summary, simulate=True)
+            else:
+                res = notification_service.notify_department(dept, enquiry, custom_summary=summary)
             dept_name = DEPARTMENT_META.get(dept, {}).get("department_name", dept.value)
             routed_names.append(dept_name)
             dispatch_results.append(res)

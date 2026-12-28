@@ -207,7 +207,7 @@ def test_agent_dynamic_gemini_tool_loop_with_mocked_sdk(monkeypatch):
         )
     )
     assert res.execution_mode == "gemini_agent"
-    assert turn_counter["count"] == 3
+    assert turn_counter["count"] == 2
     assert res.is_mock is False
     assert res.category == CategoryEnum.COMPLAINT
     assert res.secondary_category == "Billing"
@@ -409,7 +409,7 @@ def test_bug01_whole_word_sue_does_not_match_issue():
     assert legal_threat.human_escalation_required is True
 
 
-def test_bug02_fallback_after_ticket_creation_does_not_duplicate_ticket(monkeypatch):
+def test_live_failure_after_ticket_creation_reports_saved_ticket_without_fallback(monkeypatch):
     monkeypatch.setenv("OFFLINE_MOCK_MODE", "False")
     monkeypatch.setenv("GEMINI_API_KEY", "test-dummy-key")
 
@@ -441,20 +441,21 @@ def test_bug02_fallback_after_ticket_creation_does_not_duplicate_ticket(monkeypa
     from app.services.llm_client import llm_client
     monkeypatch.setattr(llm_client, "get_genai_client", lambda: fake_client)
 
-    res = support_agent.run(
-        ChatRequest(
-            message="I cannot log into my account.",
-            session_id="s-bug02",
-            user_name="Pat",
-            user_email="pat.bug02@example.com",
+    import pytest
+    from app.agent.support_agent import AgentServiceError
+    with pytest.raises(AgentServiceError) as failure:
+        support_agent.run(
+            ChatRequest(
+                message="I cannot log into my account.",
+                session_id="s-bug02",
+                user_name="Pat",
+                user_email="pat.bug02@example.com",
+            )
         )
-    )
-    assert res.is_mock is True
-    assert res.ticket_logged is True
     stored = db_manager.lookup_customer_history(user_email="pat.bug02@example.com")
     assert len(stored) == 1
-    assert stored[0]["enquiry_id"] == res.enquiry_id
-    assert stored[0]["execution_mode"] == "mock_simulation"
+    assert stored[0]["enquiry_id"] == failure.value.ticket_id
+    assert stored[0]["execution_mode"] == "gemini_agent"
 
 
 def test_bug03_hybrid_search_prefers_current_kb_and_filters_irrelevant():

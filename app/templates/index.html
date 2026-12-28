@@ -40,7 +40,7 @@
                             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
                             <span>Escalation Queue</span>
                         </span>
-                        <span id="escalation-count-badge" class="nav-badge">0</span>
+                        <span id="escalation-count-badge" class="nav-badge" title="Loading pending review count">—</span>
                     </button>
 
                     <button type="button" onclick="switchTab('enquiries')" id="tab-btn-enquiries" class="nav-item">
@@ -173,16 +173,16 @@
                                 </div>
                                 <button type="button" class="btn btn-secondary btn-sm" onclick="startNewChat()">New Chat</button>
                             </div>
-                            <div class="sample-enquiries">
-                                <div class="field-label">Sample enquiries</div>
+                            <div class="sample-enquiries" id="quick-queries">
+                                <div class="field-label">Quick enquiries</div>
                                 <div class="sample-buttons">
-                                    <button type="button" onclick="setSamplePrompt('sales')" class="preset-btn">Sales</button>
-                                    <button type="button" onclick="setSamplePrompt('support')" class="preset-btn">Support</button>
-                                    <button type="button" onclick="setSamplePrompt('billing')" class="preset-btn">Billing</button>
-                                    <button type="button" onclick="setSamplePrompt('complaint')" class="preset-btn preset-complaint">Complaint</button>
-                                    <button type="button" onclick="setSamplePrompt('multi')" class="preset-btn">Multi-Intent</button>
+                                    <button type="button" data-sample="sales" class="preset-btn">Sales</button>
+                                    <button type="button" data-sample="support" class="preset-btn">Support</button>
+                                    <button type="button" data-sample="billing" class="preset-btn">Billing</button>
+                                    <button type="button" data-sample="complaint" class="preset-btn preset-complaint">Complaint</button>
+                                    <button type="button" data-sample="multi" class="preset-btn">Multi-Intent</button>
                                 </div>
-                                <p class="card-subtitle">Choose a sample to edit before sending.</p>
+                                <p class="card-subtitle">Select a quick enquiry to send it, or type your own below.</p>
                             </div>
 
                             <div id="chat-messages" class="chat-stream" role="log" aria-label="Conversation" aria-live="polite">
@@ -476,6 +476,6 @@
         </div>
     </div>
 
-    <script src="/static/js/app.js?v=2.7"></script>
+    <script src="/static/js/app.js?v=3.0"></script>
 </body>
 </html>

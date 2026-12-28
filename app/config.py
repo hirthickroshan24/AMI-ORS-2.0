@@ -1,3 +1,6 @@
+import os
+from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 from typing import List, Optional
 from dotenv import load_dotenv
@@ -5,6 +8,11 @@ from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 BASE_DIR = Path(__file__).resolve().parent.parent
+# Capture the opt-in before dotenv is loaded. Normal runs always use the
+# project database; isolated runs must explicitly select another file.
+_SQLITE_OVERRIDE = os.environ.get("AMI_SQLITE_OVERRIDE")
+_request_settings = ContextVar("ami_request_settings", default=None)
+DEFAULT_SQLITE_DB_PATH = "data/storage/ami_ors.db"
 load_dotenv(BASE_DIR / ".env", override=True)
 
 
@@ -16,6 +24,9 @@ class Settings(BaseSettings):
     EMBEDDING_MODEL: str = Field(default="gemini-embedding-001")
     OFFLINE_MOCK_MODE: bool = Field(default=False)
     MAX_AGENT_STEPS: int = Field(default=6, ge=1, le=12)
+    GEMINI_TIMEOUT_SECONDS: int = Field(default=20, ge=1, le=120)
+    GEMINI_SINGLE_TURN_SECONDS: int = Field(default=35, ge=1, le=120)
+    AGENT_MAX_SECONDS: int = Field(default=45, ge=1, le=180)
 
     # Pinecone Vector Database (Optional)
     PINECONE_API_KEY: Optional[str] = Field(default=None)
@@ -44,7 +55,7 @@ class Settings(BaseSettings):
     GOOGLE_DRIVE_FOLDER_ID: Optional[str] = Field(default=None)
 
     # SQLite & Security
-    SQLITE_DB_PATH: str = Field(default="data/storage/ami_ors.db")
+    SQLITE_DB_PATH: str = Field(default=DEFAULT_SQLITE_DB_PATH)
     CORS_ALLOWED_ORIGINS: str = Field(default="http://127.0.0.1:8000,http://localhost:8000")
     ADMIN_SETTINGS_TOKEN: Optional[str] = Field(default=None)
 
@@ -69,8 +80,21 @@ class Settings(BaseSettings):
 
 
 def get_settings() -> Settings:
+    current = _request_settings.get()
+    if current is not None:
+        return current
     load_dotenv(BASE_DIR / ".env", override=True)
-    return Settings()
+    return Settings(SQLITE_DB_PATH=_SQLITE_OVERRIDE or DEFAULT_SQLITE_DB_PATH)
+
+
+@contextmanager
+def settings_scope():
+    """Reuse one configuration snapshot throughout an agent request."""
+    token = _request_settings.set(get_settings())
+    try:
+        yield
+    finally:
+        _request_settings.reset(token)
 
 
 settings = get_settings()

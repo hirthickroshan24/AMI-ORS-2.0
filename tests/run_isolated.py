@@ -13,6 +13,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="ami-pytest-") as tmp:
         os.environ.update({
             "SQLITE_DB_PATH": str(Path(tmp) / "test.db"),
+            "AMI_SQLITE_OVERRIDE": str(Path(tmp) / "test.db"),
             "OFFLINE_MOCK_MODE": "True",
             "EMAIL_MODE": "mock",
             "PINECONE_API_KEY": "",

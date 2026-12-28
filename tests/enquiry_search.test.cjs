@@ -83,3 +83,46 @@ test("loads subsequent pages before rendering the ledger", async () => {
     await loading;
     assert.match(body.innerHTML, /ENQ-LAST/);
 });
+
+test("dashboard reads recover from a transient connection failure", async () => {
+    let attempts = 0;
+    const context = vm.createContext({
+        document: { addEventListener() {} }, TypeError,
+        setTimeout: callback => { queueMicrotask(callback); },
+        fetch: async () => {
+            if (++attempts === 1) throw new TypeError("Failed to fetch");
+            return { ok: true, status: 200 };
+        }
+    });
+    vm.runInContext(source, context);
+    const response = await context.fetchDashboardResource("/api/enquiries");
+    assert.equal(response.status, 200);
+    assert.equal(attempts, 2);
+});
+
+test("unavailable escalation count is not reported as zero", async () => {
+    const badge = { textContent: "0", title: "" };
+    let attempts = 0;
+    const context = vm.createContext({
+        document: { addEventListener() {}, getElementById: () => badge }, TypeError,
+        setTimeout: callback => { queueMicrotask(callback); },
+        fetch: async () => { attempts++; throw new TypeError("Failed to fetch"); }
+    });
+    vm.runInContext(source, context);
+    await context.refreshEscalationBadge();
+    assert.equal(attempts, 3);
+    assert.equal(badge.textContent, "—");
+    assert.match(badge.title, /unavailable/);
+});
+
+test("dashboard reads do not retry HTTP errors", async () => {
+    let attempts = 0;
+    const context = vm.createContext({
+        document: { addEventListener() {} },
+        fetch: async () => { attempts++; return { ok: false, status: 500 }; }
+    });
+    vm.runInContext(source, context);
+    const response = await context.fetchDashboardResource("/api/enquiries");
+    assert.equal(response.status, 500);
+    assert.equal(attempts, 1);
+});

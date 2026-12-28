@@ -70,13 +70,13 @@ def test_live_model_receives_history_and_avoids_repeated_greeting(monkeypatch):
         models=SimpleNamespace(generate_content=generate_content)
     ))
     monkeypatch.setattr(llm_client, "record_runtime_status", lambda *args: None)
-    first = support_agent.run(request("Hello"))
+    first = support_agent.run(request("Hello, can you explain your service?"))
     second = support_agent.run(request("Can you explain more?"))
     assert not first.is_mock and not second.is_mock
-    assert "User: Hello" in prompts[1]
+    assert "User: Hello, can you explain your service?" in prompts[1]
     assert "Assistant: Hello Alex Rivera" in prompts[1]
     assert second.reply == "let’s continue."
-    support_agent.run(request("Hello", session="fresh-live"))
+    support_agent.run(request("Can you explain your service?", session="fresh-live"))
     assert "No previous messages" in prompts[2]
 
 

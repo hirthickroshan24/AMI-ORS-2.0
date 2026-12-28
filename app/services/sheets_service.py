@@ -3,6 +3,7 @@ from typing import Any, Dict, List, Optional
 from app.config import get_settings
 from app.database import db_manager
 from app.models import EnrichedEnquiry
+from app.timing import timed_stage
 
 logger = logging.getLogger(__name__)
 
@@ -20,10 +21,64 @@ class GoogleSheetsService:
         routed_to: str = "Pending",
         escalation_reason: Optional[str] = None,
         execution_mode: str = "gemini_agent",
+        local_only: bool = False,
     ) -> Dict[str, Any]:
         self.settings = get_settings()
 
         # 1. Always persist to SQLite
+        with timed_stage("sqlite.persist"):
+            self._persist_enquiry(enquiry, status, routed_to, escalation_reason, execution_mode)
+
+        if local_only:
+            return {"stored_locally": True, "stored_in_google_sheets": False, "storage_backend": "sqlite"}
+
+        # 2. Optionally append to Google Sheets
+        creds_path = self.settings.resolve_path(self.settings.GOOGLE_SERVICE_ACCOUNT_FILE)
+        sheet_id = self.settings.GOOGLE_SHEET_ID
+
+        if creds_path.exists() and sheet_id:
+            try:
+                from google.oauth2 import service_account
+                from googleapiclient.discovery import build
+                from google_auth_httplib2 import AuthorizedHttp
+                import httplib2
+
+                scopes = ["https://www.googleapis.com/auth/spreadsheets"]
+                creds = service_account.Credentials.from_service_account_file(str(creds_path), scopes=scopes)
+                transport = AuthorizedHttp(creds, http=httplib2.Http(timeout=10))
+                service = build("sheets", "v4", http=transport, cache_discovery=False)
+
+                row_values = [
+                    enquiry.enquiry_id, enquiry.created_at, enquiry.user_name, enquiry.user_email,
+                    enquiry.category.value, enquiry.secondary_category or "None", enquiry.priority.value,
+                    enquiry.sentiment.value, "YES" if enquiry.human_escalation_required else "NO",
+                    f"{enquiry.confidence:.2f}", enquiry.raw_message, enquiry.reasoning,
+                ]
+                with timed_stage("sheets.append"):
+                    result = service.spreadsheets().values().append(
+                        spreadsheetId=sheet_id, range="Sheet1!A:L", valueInputOption="USER_ENTERED",
+                        body={"values": [row_values]},
+                    ).execute(num_retries=0)
+                return {
+                    "stored_in_google_sheets": True, "sheet_id": sheet_id,
+                    "updated_cells": result.get("updates", {}).get("updatedCells", 0),
+                    "stored_locally": True, "storage_backend": "sqlite",
+                }
+            except Exception:
+                logger.warning("Google Sheets append failed; enquiry remains stored locally")
+                return {
+                    "stored_in_google_sheets": False, "error": "Google Sheets append failed.",
+                    "stored_locally": True, "storage_backend": "sqlite",
+                }
+
+        return {
+            "stored_in_google_sheets": False,
+            "reason": "Google Service Account credentials or Sheet ID not configured. Saved to SQLite database.",
+            "stored_locally": True, "storage_backend": "sqlite",
+        }
+
+    @staticmethod
+    def _persist_enquiry(enquiry, status, routed_to, escalation_reason, execution_mode):
         db_manager.upsert_enquiry(
             enquiry_id=enquiry.enquiry_id,
             session_id=enquiry.session_id,
@@ -43,69 +98,8 @@ class GoogleSheetsService:
             escalation_reason=escalation_reason,
             execution_mode=execution_mode,
             created_at=enquiry.created_at,
+            create_only=True,
         )
-
-        # 2. Optionally append to Google Sheets
-        creds_path = self.settings.resolve_path(self.settings.GOOGLE_SERVICE_ACCOUNT_FILE)
-        sheet_id = self.settings.GOOGLE_SHEET_ID
-
-        if creds_path.exists() and sheet_id:
-            try:
-                from google.oauth2 import service_account
-                from googleapiclient.discovery import build
-
-                scopes = ["https://www.googleapis.com/auth/spreadsheets"]
-                creds = service_account.Credentials.from_service_account_file(str(creds_path), scopes=scopes)
-                service = build("sheets", "v4", credentials=creds)
-
-                row_values = [
-                    enquiry.enquiry_id,
-                    enquiry.created_at,
-                    enquiry.user_name,
-                    enquiry.user_email,
-                    enquiry.category.value,
-                    enquiry.secondary_category or "None",
-                    enquiry.priority.value,
-                    enquiry.sentiment.value,
-                    "YES" if enquiry.human_escalation_required else "NO",
-                    f"{enquiry.confidence:.2f}",
-                    enquiry.raw_message,
-                    enquiry.reasoning,
-                ]
-
-                result = (
-                    service.spreadsheets()
-                    .values()
-                    .append(
-                        spreadsheetId=sheet_id,
-                        range="Sheet1!A:L",
-                        valueInputOption="USER_ENTERED",
-                        body={"values": [row_values]},
-                    )
-                    .execute()
-                )
-                return {
-                    "stored_in_google_sheets": True,
-                    "sheet_id": sheet_id,
-                    "updated_cells": result.get("updates", {}).get("updatedCells", 0),
-                    "stored_locally": True,
-                    "storage_backend": "sqlite",
-                }
-            except Exception as e:
-                logger.error(f"Failed to append to Google Sheets: {e}")
-                return {
-                    "stored_in_google_sheets": False,
-                    "error": str(e),
-                    "stored_locally": True,
-                    "storage_backend": "sqlite",
-                }
-
-        return {
-            "stored_in_google_sheets": False,
-            "reason": "Google Service Account credentials or Sheet ID not configured. Saved to SQLite database.",
-            "stored_locally": True,
-            "storage_backend": "sqlite",
-        }
 
     def list_all_enquiries(
         self,

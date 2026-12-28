@@ -79,6 +79,7 @@ class EmailNotificationService:
         html_body: str,
         enquiry_id: str = "N/A",
         department: str = "General",
+        simulate: bool = False,
     ) -> Dict[str, Any]:
         self.settings = get_settings()
         email_mode = (self.settings.EMAIL_MODE or "mock").lower()
@@ -91,9 +92,9 @@ class EmailNotificationService:
             return {"sent": False, "simulated": True, "reason": "No recipient email configured."}
 
         # Safety guard: mock mode is the default unless EMAIL_MODE=smtp AND credentials exist
-        if email_mode != "smtp" or not user or not password:
+        if simulate or email_mode != "smtp" or not user or not password:
             reason = (
-                "EMAIL_MODE=mock active (safe default)"
+                "Local fallback simulation" if simulate else "EMAIL_MODE=mock active (safe default)"
                 if email_mode != "smtp"
                 else "SMTP credentials not configured"
             )
@@ -196,6 +197,7 @@ class EmailNotificationService:
         department: CategoryEnum,
         enquiry: EnrichedEnquiry,
         custom_summary: Optional[str] = None,
+        simulate: bool = False,
     ) -> Dict[str, Any]:
         meta = DEPARTMENT_META.get(department, DEPARTMENT_META[CategoryEnum.OTHER])
         recipient = self._get_department_recipient(department)
@@ -214,11 +216,12 @@ class EmailNotificationService:
             html_body=body,
             enquiry_id=enquiry.enquiry_id,
             department=meta["department_name"],
+            simulate=simulate,
         )
         res["department_name"] = meta["department_name"]
         return res
 
-    def send_general_notification(self, enquiry: EnrichedEnquiry) -> Dict[str, Any]:
+    def send_general_notification(self, enquiry: EnrichedEnquiry, simulate: bool = False) -> Dict[str, Any]:
         self.settings = get_settings()
         recipient = self.settings.ADMIN_EMAIL or self.settings.SMTP_USER or "admin@example.com"
         subject = f"[New Enquiry Received] {enquiry.subject}"
@@ -235,6 +238,7 @@ class EmailNotificationService:
             html_body=body,
             enquiry_id=enquiry.enquiry_id,
             department="General Admin",
+            simulate=simulate,
         )
 
     def notify_sales(self, enquiry: EnrichedEnquiry) -> Dict[str, Any]:

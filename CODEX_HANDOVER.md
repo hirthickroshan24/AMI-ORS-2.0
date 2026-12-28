@@ -27,11 +27,17 @@ Follow [README.md](README.md) for installation, configuration, demonstration and
 
 ## Verification
 
-The 24 December 2026 local run passed 44 Python tests with two dependency deprecation warnings and 7 JavaScript tests. Gemini behaviour was tested with mocked responses. Chrome exited before returning a blank page. Edge passed the isolated search smoke test and a temporary dashboard walkthrough covering chat, ticket creation, search, New Chat and a narrow layout. Live integrations were not verified.
+The 28 December 2026 isolated test run passed **221 Python tests** (with 2 dependency deprecation warnings: OpenTelemetry and Starlette `TestClient`) and **16 JavaScript tests**. Gemini behaviour in automated tests was verified with mocked responses and isolated temporary SQLite databases. Live integrations were not invoked during automated testing.
+
+## Reliability safeguards
+
+- Pre-persistence guards prevent ticket creation, routing, or escalation on vague help requests and purely informational policy/FAQ questions, even if the model attempts those tool calls or customer history contains prior unresolved complaints.
+- Runtime guardrails block unverified escalation claims and ensure customer-history references match distinct retrieved prior records (excluding the current ticket).
+- Deterministic local fallback handles actionable billing/refund/support/complaint requests and grounded informational KB questions during recoverable Gemini failures (`timeout`, `503`, `504`, transport errors), while clearly labelling fallback responses and keeping mock notifications honest.
+- Ticket creation and submission replays are idempotent via `request_id`.
 
 ## Remaining work
 
-- Perform a manual visual walkthrough if desired. The automated Edge check used a temporary database and mock integrations.
-- Evaluate the OpenTelemetry and Starlette test client deprecation warnings during a dependency update.
-- Verify live integrations separately with authorization and test resources.
-- Review the proposed documentation changes before committing. Keep the historical final test report local unless explicitly approved for submission.
+- Perform a final manual walkthrough after restarting `python run.py` (see the checklist in the final report).
+- Evaluate the OpenTelemetry and Starlette test client deprecation warnings during a future dependency update.
+- Keep `FINAL_TEST_REPORT.md` local (unstaged) unless explicitly approved for submission.

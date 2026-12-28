@@ -7,6 +7,7 @@ from app.database import db_manager
 from app.models import EnrichedEnquiry
 from app.services.ingestion_service import ALLOWED_KB_EXTENSIONS, ingestion_service
 from app.services.llm_client import llm_client
+from app.timing import timed_stage
 
 logger = logging.getLogger(__name__)
 
@@ -118,7 +119,8 @@ class PineconeKnowledgeBaseTool:
 
     def search(self, query: str, top_k: int = 3) -> List[Dict[str, Any]]:
         self.settings = get_settings()
-        local_matches = self._local_search(query, top_k=top_k)
+        with timed_stage("kb.local"):
+            local_matches = self._local_search(query, top_k=top_k)
 
         # Prefer current authoritative local KB when we already have a strong verified match
         if local_matches and local_matches[0]["score"] >= 0.5:
@@ -129,7 +131,7 @@ class PineconeKnowledgeBaseTool:
 
         if api_key and index_name and not self.settings.OFFLINE_MOCK_MODE:
             try:
-                from pinecone import Pinecone
+                from pinecone import Pinecone, RetryConfig
 
                 active_sources = {
                     f.name
@@ -140,12 +142,16 @@ class PineconeKnowledgeBaseTool:
                 q_stems = self._query_stems(query)
                 min_hits = 2 if len(q_stems) >= 3 else 1
 
-                pc = Pinecone(api_key=api_key)
-                existing_indexes = [idx.name for idx in pc.list_indexes()]
+                pc = Pinecone(api_key=api_key, timeout=5, retry_config=RetryConfig(max_retries=0))
+                with timed_stage("pinecone.indexes"):
+                    existing_indexes = [idx.name for idx in pc.list_indexes()]
                 if index_name in existing_indexes:
-                    index = pc.Index(index_name)
-                    query_vector = llm_client.get_embedding(query, dimension=1024)
-                    res = index.query(vector=query_vector, top_k=top_k * 2, include_metadata=True)
+                    with timed_stage("pinecone.connect"):
+                        index = pc.Index(index_name)
+                    with timed_stage("gemini.embedding"):
+                        query_vector = llm_client.get_embedding(query, dimension=1024)
+                    with timed_stage("pinecone.query"):
+                        res = index.query(vector=query_vector, top_k=top_k * 2, include_metadata=True)
 
                     matches = []
                     seen = set()
@@ -184,8 +190,8 @@ class PineconeKnowledgeBaseTool:
                         )
                     if matches:
                         return matches[:top_k]
-            except Exception as e:
-                logger.warning(f"Pinecone query error ({e}); falling back to local chunked KB search.")
+            except Exception:
+                logger.warning("Remote retrieval failed; using local knowledge base results")
 
         return local_matches[:top_k]
 

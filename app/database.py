@@ -2,6 +2,7 @@ import json
 import logging
 import sqlite3
 import threading
+import time
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -17,7 +18,6 @@ class DatabaseManager:
         self._lock = threading.Lock()
         self._override_path = db_path
         self._initialized_path: Optional[Path] = None
-        self.ensure_initialized()
 
     @property
     def db_path(self) -> Path:
@@ -30,7 +30,18 @@ class DatabaseManager:
         path.parent.mkdir(parents=True, exist_ok=True)
         conn = sqlite3.connect(str(path), check_same_thread=False, timeout=15.0)
         conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL;")
+        # Concurrent first opens can race while enabling WAL. Existing WAL databases
+        # need no mode change on every connection.
+        for attempt in range(5):
+            try:
+                if conn.execute("PRAGMA journal_mode").fetchone()[0].lower() != "wal":
+                    conn.execute("PRAGMA journal_mode=WAL;")
+                break
+            except sqlite3.OperationalError as exc:
+                if "locked" not in str(exc).lower() or attempt == 4:
+                    conn.close()
+                    raise
+                time.sleep(0.05 * (attempt + 1))
         conn.execute("PRAGMA foreign_keys=ON;")
         return conn
 
@@ -79,6 +90,14 @@ class DatabaseManager:
 
                     CREATE INDEX IF NOT EXISTS idx_messages_session ON conversation_messages(session_id);
 
+                    CREATE TABLE IF NOT EXISTS chat_requests (
+                        request_id TEXT PRIMARY KEY,
+                        fingerprint TEXT NOT NULL,
+                        enquiry_id TEXT NOT NULL,
+                        state TEXT NOT NULL,
+                        response_json TEXT
+                    );
+
                     CREATE TABLE IF NOT EXISTS agent_traces (
                         id INTEGER PRIMARY KEY AUTOINCREMENT,
                         enquiry_id TEXT NOT NULL,
@@ -123,6 +142,39 @@ class DatabaseManager:
                 conn.commit()
             self._initialized_path = current_path
 
+    def claim_chat_request(self, request_id: str, fingerprint: str, enquiry_id: str):
+        """Claim a submission once. A failed submission with a saved ticket cannot be rerun."""
+        self.ensure_initialized()
+        with self._lock, self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT * FROM chat_requests WHERE request_id = ?", (request_id,)).fetchone()
+            if row is None:
+                if conn.execute("SELECT 1 FROM enquiries WHERE enquiry_id = ?", (enquiry_id,)).fetchone():
+                    return {"state": "collision"}
+                conn.execute("INSERT INTO chat_requests VALUES (?, ?, ?, 'running', NULL)",
+                             (request_id, fingerprint, enquiry_id))
+                return {"state": "claimed", "enquiry_id": enquiry_id}
+            if row["fingerprint"] != fingerprint:
+                return {"state": "conflict"}
+            if row["state"] == "complete":
+                return {"state": "complete", "response_json": row["response_json"]}
+            if row["state"] == "running":
+                saved = conn.execute("SELECT 1 FROM enquiries WHERE enquiry_id = ?", (row["enquiry_id"],)).fetchone()
+                if saved:
+                    return {"state": "saved", "enquiry_id": row["enquiry_id"]}
+                return {"state": "running", "enquiry_id": row["enquiry_id"]}
+            saved = conn.execute("SELECT 1 FROM enquiries WHERE enquiry_id = ?", (row["enquiry_id"],)).fetchone()
+            if saved:
+                return {"state": "saved", "enquiry_id": row["enquiry_id"]}
+            conn.execute("UPDATE chat_requests SET state = 'running' WHERE request_id = ?", (request_id,))
+            return {"state": "claimed", "enquiry_id": row["enquiry_id"]}
+
+    def finish_chat_request(self, request_id: str, response_json: Optional[str] = None):
+        self.ensure_initialized()
+        with self._lock, self._connect() as conn:
+            conn.execute("UPDATE chat_requests SET state = ?, response_json = ? WHERE request_id = ?",
+                         ("complete" if response_json is not None else "failed", response_json, request_id))
+
     def upsert_enquiry(
         self,
         enquiry_id: str,
@@ -143,14 +195,14 @@ class DatabaseManager:
         escalation_reason: Optional[str] = None,
         execution_mode: str = "gemini_agent",
         created_at: Optional[str] = None,
+        create_only: bool = False,
     ) -> Dict[str, Any]:
         self.ensure_initialized()
         now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         created = created_at or now
         with self._lock:
             with self._connect() as conn:
-                conn.execute(
-                    """
+                statement = """
                     INSERT INTO enquiries (
                         enquiry_id, session_id, user_name, user_email, raw_message,
                         category, secondary_category, priority, sentiment, confidence,
@@ -171,7 +223,11 @@ class DatabaseManager:
                         escalation_reason=COALESCE(excluded.escalation_reason, enquiries.escalation_reason),
                         execution_mode=excluded.execution_mode,
                         updated_at=excluded.updated_at
-                    """,
+                    """
+                if create_only:
+                    statement = statement.split("ON CONFLICT(enquiry_id)", 1)[0]
+                conn.execute(
+                    statement,
                     (
                         enquiry_id,
                         session_id,
@@ -341,6 +397,13 @@ class DatabaseManager:
                     "SELECT * FROM escalations WHERE enquiry_id = ?", (enquiry_id,)
                 ).fetchone()
         return dict(row) if row else {}
+
+    def get_escalation(self, enquiry_id: str) -> Optional[Dict[str, Any]]:
+        self.ensure_initialized()
+        with self._lock:
+            with self._connect() as conn:
+                row = conn.execute("SELECT * FROM escalations WHERE enquiry_id = ?", (enquiry_id,)).fetchone()
+        return dict(row) if row else None
 
     def list_escalations(self, status: Optional[str] = None) -> List[Dict[str, Any]]:
         self.ensure_initialized()

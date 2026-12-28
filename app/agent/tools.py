@@ -1,9 +1,11 @@
 import time
 import uuid
+import re
 from datetime import datetime
 from typing import Any, Dict, List, Optional
 from pydantic import ValidationError
 from app.database import db_manager
+from app.timing import log_failure, mark_progress, timed_stage
 from app.models import (
     AgentToolCallTrace,
     CategoryEnum,
@@ -30,7 +32,7 @@ class AgentRunContext:
         self.request = request
         self.execution_mode = execution_mode
         date_prefix = datetime.now().strftime("%Y%m%d")
-        self.enquiry_id = f"ENQ-{date_prefix}-{uuid.uuid4().hex[:6].upper()}"
+        self.enquiry_id = f"ENQ-{date_prefix}-{uuid.uuid4().hex[:12].upper()}"
         self.created_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
         self.ticket_logged: bool = False
@@ -49,8 +51,13 @@ class AgentRunContext:
         self.escalation_reason: Optional[str] = None
         self.retrieved_sources: List[Dict[str, Any]] = []
         self.history_matches: List[Dict[str, Any]] = []
+        self.history_lookup_succeeded: bool = False
         self.tool_traces: List[AgentToolCallTrace] = []
         self.step_counter: int = 0
+        self.local_knowledge_only = False
+        self.local_actions_only = False
+        self.review_planned = False
+        self.completed_actions: Dict[str, Dict[str, Any]] = {}
 
     def build_enquiry(self) -> EnrichedEnquiry:
         words = self.request.message.strip().split()
@@ -100,6 +107,9 @@ class AgentToolbox:
         raw_args: Dict[str, Any],
         is_mock: bool = False,
     ) -> Dict[str, Any]:
+        mutating = tool_name in {"create_or_update_ticket", "route_to_department", "escalate_to_human"}
+        if mutating and tool_name in ctx.completed_actions:
+            return ctx.completed_actions[tool_name]
         t0 = time.time()
         ctx.step_counter += 1
         step_idx = ctx.step_counter
@@ -150,6 +160,8 @@ class AgentToolbox:
                     duration_ms=duration,
                 )
             )
+            if mutating:
+                ctx.completed_actions[tool_name] = output
             return output
 
         except ValidationError as ve:
@@ -169,8 +181,15 @@ class AgentToolbox:
             )
             return output
         except Exception as e:
+            stages = {"search_knowledge_base": "tool.knowledge", "lookup_customer_history": "tool.history",
+                      "create_or_update_ticket": "tool.persist", "route_to_department": "tool.route",
+                      "escalate_to_human": "tool.escalate"}
+            log_failure(stages.get(tool_name, "tool.unknown"), e)
+            if mutating:
+                # A tool may already have persisted or notified. Never retry it in this run.
+                raise RuntimeError("A ticket action could not be completed safely") from None
             duration = round((time.time() - t0) * 1000, 2)
-            output = {"error": str(e)}
+            output = {"error": "The requested tool could not complete."}
             ctx.tool_traces.append(
                 AgentToolCallTrace(
                     step_index=step_idx,
@@ -185,7 +204,8 @@ class AgentToolbox:
             return output
 
     def _tool_search_kb(self, ctx: AgentRunContext, args: SearchKBInput):
-        results = kb_tool.search(args.query, top_k=args.top_k)
+        results = (kb_tool._local_search(args.query, top_k=args.top_k) if ctx.local_knowledge_only
+                   else kb_tool.search(args.query, top_k=args.top_k))
 
         # Merge & deduplicate across multiple search calls within the same run
         combined = list(ctx.retrieved_sources) + list(results)
@@ -224,8 +244,16 @@ class AgentToolbox:
             enquiry_id=args.enquiry_id,
             limit=5,
         )
-        prior = [r for r in records if r["enquiry_id"] != ctx.enquiry_id]
+        prior = []
+        seen_ids = set()
+        for r in records:
+            rid = r.get("enquiry_id")
+            if not rid or rid == ctx.enquiry_id or rid in seen_ids:
+                continue
+            seen_ids.add(rid)
+            prior.append(r)
         ctx.history_matches = prior
+        ctx.history_lookup_succeeded = True
         compact = [
             {
                 "enquiry_id": r["enquiry_id"],
@@ -253,6 +281,8 @@ class AgentToolbox:
     def _tool_create_or_update_ticket(
         self, ctx: AgentRunContext, args: CreateOrUpdateTicketInput
     ):
+        if ctx.ticket_logged:
+            return {"enquiry_id": ctx.enquiry_id, "stored_in_sqlite": True}, "Ticket already saved."
         ctx.category = args.category
         if args.secondary_category and args.secondary_category != args.category:
             ctx.secondary_category = args.secondary_category.value
@@ -262,8 +292,6 @@ class AgentToolbox:
         ctx.sentiment = args.sentiment
         ctx.confidence = args.confidence
         ctx.reasoning = args.reasoning
-        ctx.ticket_logged = True
-
         enquiry = ctx.build_enquiry()
         ctx.enriched_enquiry = enquiry
 
@@ -274,12 +302,17 @@ class AgentToolbox:
             routed_to=ctx.routed_to,
             escalation_reason=ctx.escalation_reason,
             execution_mode=ctx.execution_mode,
+            **({"local_only": True} if ctx.local_actions_only else {}),
         )
-        admin_alert = notification_service.send_general_notification(enquiry)
+        ctx.ticket_logged = True
+        mark_progress(ticket_saved=True)
+        with timed_stage("notification.admin"):
+            admin_alert = (notification_service.send_general_notification(enquiry, simulate=True)
+                           if ctx.local_actions_only else notification_service.send_general_notification(enquiry))
         real_admin_sent = bool(admin_alert.get("sent") and not admin_alert.get("simulated", True))
         if real_admin_sent:
             ctx.real_email_sent = True
-        else:
+        elif admin_alert.get("sent") and admin_alert.get("simulated", True):
             ctx.simulated_notification = True
 
         sec_note = f" + {ctx.secondary_category}" if ctx.secondary_category else ""
@@ -296,6 +329,8 @@ class AgentToolbox:
         }, summary
 
     def _tool_route_department(self, ctx: AgentRunContext, args: RouteDepartmentInput):
+        if not ctx.ticket_logged:
+            raise ValueError("A ticket must be saved before routing")
         # Enforce 1-to-1 consistency with logged ticket intents
         if ctx.ticket_logged:
             consistent_depts: List[CategoryEnum] = [ctx.category]
@@ -310,11 +345,13 @@ class AgentToolbox:
         if not ctx.enriched_enquiry:
             ctx.enriched_enquiry = ctx.build_enquiry()
 
-        route_res = category_router.route_and_notify(
-            ctx.enriched_enquiry,
-            departments=target_depts,
-            summary=args.summary,
-        )
+        with timed_stage("routing.notification"):
+            route_res = category_router.route_and_notify(
+                ctx.enriched_enquiry,
+                departments=target_depts,
+                summary=args.summary,
+                **({"simulate": True} if ctx.local_actions_only else {}),
+            )
         ctx.routed_to = route_res["routed_to"]
         ctx.routed_departments = route_res["departments"]
         if ctx.ticket_logged:
@@ -322,20 +359,25 @@ class AgentToolbox:
 
         dispatches = route_res.get("dispatches", [])
         real_sent = any(d.get("sent") and not d.get("simulated", True) for d in dispatches)
+        simulated = any(d.get("sent") and d.get("simulated", True) for d in dispatches)
+        failed = any(not d.get("sent") and not d.get("simulated", True) for d in dispatches)
         if real_sent:
             ctx.real_email_sent = True
-        elif dispatches:
+        if simulated:
             ctx.simulated_notification = True
 
         notif_mode = dispatches[0].get("mode", "mock") if dispatches else "none"
-        mode_desc = "real SMTP email sent" if real_sent else "simulated mock notification logged (no external email sent)"
+        mode_desc = ("notification failed" if failed else "real SMTP email sent" if real_sent
+                     else "simulated mock notification logged (no external email sent)" if simulated
+                     else "no notification required")
         summary = f"Routed enquiry to {ctx.routed_to} ({mode_desc})."
         return {
             "routed_to": ctx.routed_to,
             "departments": ctx.routed_departments,
             "notification_mode": notif_mode,
             "real_email_sent": real_sent,
-            "simulated": not real_sent,
+            "simulated": simulated,
+            "notification_failed": failed,
         }, summary
 
     def _tool_escalate_to_human(self, ctx: AgentRunContext, args: EscalateHumanInput):
@@ -345,6 +387,11 @@ class AgentToolbox:
             ctx.priority = args.urgency
 
         if not ctx.ticket_logged:
+            if (ctx.category == CategoryEnum.OTHER
+                    and re.search(r"\b(manager|human)\b", ctx.request.message, re.IGNORECASE)
+                    and re.search(r"\b(complaint|complain|failed|failing|ignored|unresolved)\b", ctx.request.message, re.IGNORECASE)):
+                ctx.category = CategoryEnum.COMPLAINT
+                ctx.sentiment = SentimentEnum.NEGATIVE
             fallback_ticket = CreateOrUpdateTicketInput(
                 category=ctx.category,
                 secondary_category=CategoryEnum(ctx.secondary_category) if ctx.secondary_category else None,
@@ -364,6 +411,7 @@ class AgentToolbox:
             priority=ctx.priority.value,
             reason=args.reason,
         )
+        mark_progress(ticket_saved=True, escalation_saved=True)
         summary = f"Queued ticket {ctx.enquiry_id} in Human Review Escalation Queue ({args.urgency.value})."
         return {
             "escalated": True,
