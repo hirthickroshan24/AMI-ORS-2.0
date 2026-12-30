@@ -1,13 +1,37 @@
 # Architecture and workflow — AMI-ORS 2.0
 
-## Local fallback during transient live failures
+## Provider selection and optional cross-provider fallback
 
-Gemini remains the primary path when configured. A timeout, deadline, connection
-failure or HTTP 429, 500, 502, 503 or 504 can trigger local fallback after the
-agent verifies that no ticket was saved. A saved ticket uses action recovery
-instead. Configuration, access and unexpected programming errors do not trigger
-fallback. The reported diagnostic references were absent from available project
-logs, so their original exception stages remain unconfirmed.
+Google Gemini is the primary configured provider (`LLM_PROVIDER=gemini`, default `GEMINI_MODEL=gemini-3.8-flash`). An optional OpenAI Responses API provider (`LLM_PROVIDER=openai`, default `OPENAI_MODEL=gpt-6.1-terra`, `OPENAI_TIMEOUT_SECONDS=20`, `store=False`, `max_retries=0`) can replace **only** the agent's 5-tool calling loop. Knowledge-base retrieval, embeddings (`gemini-embedding-001`) and classification always remain on Gemini regardless of `LLM_PROVIDER`. The specialized billing-workflow shortcut (`_run_billing_workflow`) is Gemini-only; OpenAI processes those messages through its general tool-calling loop.
+
+Cross-provider automatic fallback (`SupportAgent._run_with_fallback`) is **distinct from local rule-based fallback** and is disabled by default (`AI_FALLBACK_ENABLED=False`). When enabled, it switches at most once per request (`gemini` ↔ `openai`) only if **all** of the following hold:
+
+1. `AI_FALLBACK_ENABLED` is `True`.
+2. `_classify_provider_failure(exc)` classifies the error into `FALLBACK_ELIGIBLE_REASONS`:
+   - `timeout`: `AgentServiceError(timed_out=True)`, `TimeoutError`, `httpx.TimeoutException`, `APITimeoutError`, or HTTP `408`.
+   - `rate_limit`: `AgentServiceError(kind="quota")`, `RateLimitError`, or HTTP `429`.
+   - `unavailable`: `AgentServiceError(kind="service_unavailable")`, `InternalServerError`, or HTTP `500`, `502`, `503`, `504`.
+   - `connection`: `AgentServiceError(kind="connection")`, `APIConnectionError`, or `httpx.TransportError`.
+3. The secondary provider has credentials configured (`has_openai_credentials()` or `has_gemini_credentials()`).
+4. `_ticket_persisted(ctx)` returns `False` (no `ticket_logged`, no `completed_actions`, and `db_manager.get_enquiry(ctx.enquiry_id)` is `None`; fails closed on `sqlite3.Error`).
+5. At least `MIN_FALLBACK_SECONDS` (`5.0` seconds) remain before the request deadline.
+
+Auth errors (`AuthenticationError`, `PermissionDeniedError`, HTTP `401`/`403`), invalid-request errors (`BadRequestError`, `NotFoundError`, `UnprocessableEntityError`, HTTP `400`/`404`/`422`), and all other errors (such as `empty_response`, `step_limit`, or `ticket_action`) **never** trigger cross-provider fallback. When cross-provider fallback runs, it reuses the same `enquiry_id`, appends a `provider_fallback` trace step (`status="warning"`), and records `primary_provider`, `provider_used`, `fallback_used=True` and `fallback_reason` on `ChatResponse`.
+
+Live OpenAI and automatic cross-provider fallback have been validated only with isolated mocked tests (`tests/test_openai_provider.py`, `tests/test_provider_fallback.py`); **live API verification remains unverified**.
+
+## Local rule-based fallback during transient live failures
+
+When cross-provider fallback is disabled or ineligible (or after a fallback attempt also fails), deterministic local fallback handles recoverable failures only after the agent verifies `submission_state == "not_saved"` in SQLite. A saved ticket uses saved-action recovery (`local_action_confirmation`) instead:
+
+- **Vague help requests** (`is_clearly_vague_help_request`): triggered on `timed_out` or `kind in ("service_unavailable", "connection", "empty_response", "step_limit")`; returns a `local_fallback` clarification without creating a ticket.
+- **Actionable and informational fallback** (`_run_local_fallback`): triggered on `timed_out` or `kind in ("quota", "service_unavailable", "connection")`.
+
+Note that error-code inspection differs slightly between the two handlers:
+- `_classify_provider_failure` (cross-provider fallback) reads `getattr(exc, "code", None) or getattr(exc, "status_code", None)`, maps HTTP `504` to `"unavailable"`, and maps `400`/`404`/`422` to `"invalid_request"`.
+- The outer handler in `SupportAgent._run` (local fallback / final error mapping) inspects only `getattr(exc, "code", None)` (not `.status_code`) for non-`AgentServiceError` exceptions, treating `408`/`504` as `timed_out`, `429` as `quota`, `500`/`502`/`503` as `service_unavailable`, non-timeout `httpx.TransportError` as `connection`, `401`/`403` as `access`, and `400`/`404` as `model_request`. (In `_run_openai_agent`, `APITimeoutError`, `RateLimitError`, `APIConnectionError`, and `InternalServerError` are caught and converted into `AgentServiceError`; uncaught OpenAI SDK errors such as `AuthenticationError` or `BadRequestError` fall through with `.code=None` and `.status_code` set, so neither cross-provider nor local fallback runs.)
+
+Configuration, access and unexpected programming errors do not trigger local fallback. Reported historical diagnostic references (`f7eae3354f34`, `4cf9f1de758c`, `f63e74fda3d5`, `a5c4c97c89de`) were absent from available project logs, and earlier unexplained live warnings on 30 December 2026 (`ENQ-20261230-B18AAF8C938C`, `ENQ-20261230-335A1C7898BF`) lack saved server logs, so their original exception stages remain unconfirmed.
 
 The fallback uses conservative policy signals and the existing classifier,
 local knowledge search, SQLite ticket tools, routing and review queue. Clear
@@ -67,8 +91,9 @@ ticket write.
 flowchart TB
     Browser["HTML / CSS / JavaScript dashboard"] --> API["FastAPI routes"]
     API --> Agent["SupportAgent"]
-    Agent <--> Gemini["Gemini SDK, when configured"]
-    Agent -.-> Mock["Offline simulation / fallback"]
+    Agent <--> Gemini["Gemini SDK (default, gemini-3.8-flash)"]
+    Agent <-.-> OpenAI["Optional OpenAI Responses API (gpt-6.1-terra)"]
+    Agent -.-> Mock["Offline simulation / local fallback"]
     Agent <--> Tools["Validated agent tools"]
     Tools --> Retrieval["Knowledge retrieval"]
     Retrieval --> Local["Local documents and built-in knowledge"]
@@ -89,7 +114,7 @@ sequenceDiagram
     participant UI as Dashboard
     participant API as FastAPI
     participant Agent as SupportAgent
-    participant Model as Gemini or offline simulation
+    participant Model as Gemini / optional OpenAI / offline simulation
     participant Tools as Agent tools
     participant DB as SQLite
     UI->>API: POST /api/chat with session ID and customer details
@@ -137,7 +162,7 @@ The classifier applies policy precedence and can identify secondary intent. The 
 
 ## Reliability and submission recovery
 
-The normal live path uses bounded Gemini calls with one SDK attempt per call. The
+The normal live path uses bounded Gemini calls (or optional OpenAI Responses API calls when `LLM_PROVIDER=openai`) with one SDK attempt per call (`attempts=1` for Gemini; `max_retries=0` for OpenAI). The
 agent executes validated tools locally and uses the submission ID and payload
 fingerprint to claim a request in SQLite. A completed submission replays its
 stored response. A failed submission with a saved ticket cannot rerun its actions.

@@ -17,7 +17,7 @@ This log tracks all architectural decisions, code changes, security fixes, error
 ## Phase 1: Security Hardening, Gemini SDK Migration, PDF Support & SQLite
 
 ### Changes
-- **`app/config.py`:** Migrated config to Gemini-first (`gemini-2.5-flash` default, `gemini-embedding-001`), added `EMAIL_MODE=mock`, `SQLITE_DB_PATH`, `CORS_ALLOWED_ORIGINS`, `ADMIN_SETTINGS_TOKEN`, and `MAX_AGENT_STEPS=6`.
+- **`app/config.py`:** Migrated config to Gemini-first (historical initial default: `gemini-2.5-flash`; later upgraded to `gemini-3.8-flash` in the Gemini 3.8 upgrade phase below; `gemini-embedding-001`), added `EMAIL_MODE=mock`, `SQLITE_DB_PATH`, `CORS_ALLOWED_ORIGINS`, `ADMIN_SETTINGS_TOKEN`, and `MAX_AGENT_STEPS=6`.
 - **`app/database.py`:** Built thread-safe SQLite WAL-mode persistence (`enquiries`, `conversation_messages`, `agent_traces`, `escalations`, `email_logs`).
 - **`app/services/llm_client.py`:** Migrated from `google-generativeai` to `google-genai` (`genai.Client`), standardized 1024-dim normalized embeddings, and added explicitly labeled offline mock fallback.
 - **`app/services/ingestion_service.py`:** Fixed path traversal (`Path(filename).name` + extension allowlist) and added PDF extraction (`pypdf`).
@@ -78,7 +78,7 @@ This log tracks all architectural decisions, code changes, security fixes, error
 ### Root Causes Identified
 1. **External CDN Dependency Failure (`cdn.tailwindcss.com` & `cdnjs.cloudflare.com`):** In `app/templates/index.html`, layout, typography, `.hidden` tab/modal hiding, and button styling depended on Tailwind CDN. When the browser failed/blocked external CDNs, `.hidden` did not exist—causing all 4 tabs and both modals to display simultaneously, breaking the grid/pipeline layout, and leaving static `"Loading..."` placeholders visible permanently.
 2. **Inaccurate Header Gemini Status:** `/api/health` previously checked only whether `GEMINI_API_KEY` was non-empty (`is_live_gemini_available()`), causing the header badge to claim `"Gemini Live"` even when `.env`'s revoked key returned `403 PERMISSION_DENIED`.
-3. **Model Dropdown Mismatch & `/favicon.ico` 404:** `<select id="cfg-gemini-model">` failed to display custom `.env` model IDs (e.g. `gemini-3.1-flash-lite`) when not in the hardcoded `<option>` list, and browsers logged `404` for `/favicon.ico`.
+3. **Model Dropdown Mismatch & `/favicon.ico` 404:** `<select id="cfg-gemini-model">` failed to display custom `.env` model IDs (e.g., historical test model `gemini-3.1-flash-lite`) when not in the hardcoded `<option>` list, and browsers logged `404` for `/favicon.ico`.
 
 ### Fixes Implemented
 - **100% Local CSS & Inline SVGs (`app/static/css/style.css`, `app/templates/index.html`, `app/static/js/app.js`):** Removed all external CDNs (`tailwindcss`, `cdnjs`), built a responsive **dark navy sidebar + clean light SaaS workspace** with blue/indigo/teal accents, strict `.tab-panel` / `[hidden]` rules, cache-busted asset URLs (`?v=2.1`), dedicated Settings tab, Trace inspection modal, and inline SVG icons.
@@ -90,7 +90,7 @@ This log tracks all architectural decisions, code changes, security fixes, error
 - `pytest -v` → **11 passed, 0 failed** in `6.48s` (updated `test_homepage_and_health` asserts zero external CDNs and verifies local CSS/JS/favicon/health schema)
 - Live HTTP checks against `http://127.0.0.1:8000`:
   - `/`, `/static/css/style.css?v=2.1`, `/static/js/app.js?v=2.1`, `/favicon.ico` → all `200 OK`
-  - `/api/health?verify=true` → accurately reported `gemini_model: 'gemini-3.1-flash-lite'`, `gemini_connected: False`, `gemini_mode: 'gemini_error'` (`403 PERMISSION_DENIED` on leaked key), `email_mode: 'mock'`
+  - **Historical run — `/api/health?verify=true`:** accurately reported historical model `gemini-3.1-flash-lite`, `gemini_connected: False`, `gemini_mode: 'gemini_error'` (`403 PERMISSION_DENIED` on leaked key), `email_mode: 'mock'`
   - Verified live `sales`, `support`, `billing`, and `multi` (`Complaint` + `Billing` + `escalate_to_human`) chats, SQLite persistence, and mock email logs.
 
 
@@ -129,4 +129,20 @@ This log tracks all architectural decisions, code changes, security fixes, error
 - Chrome exited before returning a blank page in the Windows execution environment. The underlying Windows cause remains undetermined.
 - Edge passed the existing isolated search smoke test and a temporary dashboard walkthrough covering chat, ticket listing, search, New Chat and a narrow layout.
 - The walkthrough used a temporary SQLite database and mock integration settings. Live integrations were not exercised.
-- The preceding isolated Python and JavaScript results remain the latest suite results. Application code did not change.
+- The preceding isolated Python and JavaScript results remain the latest suite results at that checkpoint (superseded by later runs recorded below). Application code did not change.
+
+---
+
+## Gemini 3.8 Upgrade, OpenAI Provider & Automatic Fallback Integration (2026-12-30)
+
+- **Gemini 3.8 upgrade (commit `3ee871f`):** Upgraded default `GEMINI_MODEL` from historical `gemini-2.5-flash` to `gemini-3.8-flash` across config, `.env.example`, backend, UI datalist (`gemini-3.8-flash`, `gemini-3.6-flash`, `gemini-3.5-flash-lite`) and docs. Removed deprecated Gemini 3.x `temperature` sampling parameters and configured `ThinkingConfig(thinking_level="low")` (`max_output_tokens=256`) for `llm_client.test_connection()`. Added `tests/test_model_upgrade.py`.
+- **Optional OpenAI Responses API integration (commit `3ee871f`):** Added `openai>=1.60.0,<2.0.0` (`openai==1.109.1` installed in `.venv`), `OPENAI_API_KEY`, `OPENAI_MODEL` (default `gpt-6.1-terra`), `OPENAI_TIMEOUT_SECONDS=20`, `SupportAgent._run_openai_agent()` (`store=False`, `max_retries=0`), `llm_client.test_openai_connection()`, and Settings UI controls (`cfg-llm-provider`, `cfg-openai-model`, `cfg-openai-key`). Kept knowledge-base search, embeddings (`gemini-embedding-001`) and classification on Gemini regardless of `LLM_PROVIDER`. Kept `_run_billing_workflow` Gemini-only. Added `tests/test_openai_provider.py`.
+- **Guarded automatic provider fallback (commit `3ee871f`):** Added `AI_FALLBACK_ENABLED` (default `False`), `_classify_provider_failure()`, `_run_with_fallback()`, `_fallback_reason()`, `_ticket_persisted()`, and `_record_fallback_step()`. Switches `gemini` ↔ `openai` at most once per request only on `timeout`, `rate_limit`, `unavailable`, or `connection` errors, only with secondary credentials, zero persisted ticket/actions (failing closed on SQLite errors), and `>= 5.0` seconds remaining before the deadline. Auth (`401`/`403`) and invalid-request (`400`/`404`/`422`) errors never trigger fallback. Added `provider_used`, `primary_provider`, `fallback_used` and `fallback_reason` to `ChatResponse`. Added `tests/test_provider_fallback.py`.
+- **Test isolation fix:** Isolated `OPENAI_API_KEY`, `OPENAI_MODEL` and `AI_FALLBACK_ENABLED` in `tests/conftest.py` so local `.env` overrides cannot leak into isolated unit tests.
+- **Validation (30 December 2026):** `.\.venv\Scripts\python.exe tests/run_isolated.py` passed **274 passed, 2 warnings** (35.63s; OpenTelemetry `_logs` and Starlette `TestClient` `httpx` deprecations). `node --test tests/enquiry_search.test.cjs tests/chat_experience.test.cjs` passed **16 passed, 0 failed** (**290 passed, 0 failed**).
+
+## Live Gemini Test & Earlier Unexplained Failure Observation (2026-12-30 to 2026-12-31)
+
+- **Earlier unexplained live failure(s) (30 December 2026):** Two live enquiries persisted warning-state traces before the clean run: `ENQ-20261230-B18AAF8C938C` (`21:58:51`, `enquiries.execution_mode='local_fallback'`, 8 trace steps including `local_action_confirmation` `warning`; `chat_requests` contains three entries: `local_fallback`, `local_action_confirmation`, and `gemini_agent`) and `ENQ-20261230-335A1C7898BF` (`22:02:31`, `enquiries.execution_mode='gemini_agent'`, 4 trace steps including `local_action_confirmation` `warning`, `routed_to='No department routing required'`; `chat_requests` contains two entries: `local_action_confirmation` with `provider_used='gemini'` and `human_escalation_required=False`, plus `gemini_agent` with `human_escalation_required=True`). Because no server diagnostic log files were preserved for those attempts, the exact underlying cause of the earlier failure(s) remains unconfirmed.
+- **Successful live Gemini test (31 December 2026):** Enquiry `ENQ-20261231-0E4127DDC476` (`00:20:50`) completed cleanly in `gemini_agent` mode (`is_mock: False`, `provider_used: "gemini"`, `primary_provider: "gemini"`, `fallback_used: False`, `fallback_reason: None`). Classified as `Support` + `Billing` (`High` priority, `Negative` sentiment), routed to `Technical Support Department, Billing & Finance Department`, escalated (`status: Escalated`), and persisted **6 agent trace steps, all `success`**: `lookup_customer_history` (9.5 ms), `search_knowledge_base` (680.71 ms), `create_or_update_ticket` (105.75 ms), `route_to_department` (120.95 ms), `escalate_to_human` (16.34 ms), and `policy_guardrail_check` (12.83 ms). Per-request Gemini model ID is not recorded in SQLite.
+- **Unverified paths:** Live OpenAI Responses API execution and live automatic cross-provider fallback (`AI_FALLBACK_ENABLED=True`) remain **unverified** against live APIs.

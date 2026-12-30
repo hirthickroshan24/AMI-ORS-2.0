@@ -1,4 +1,40 @@
-# Local fallback validation
+# Current verification — 30–31 December 2026
+
+## Isolated automated suites (30 December 2026, working tree for commit `3ee871f`)
+
+Run on the working tree immediately before commit `3ee871f` was created, with no intervening application code changes:
+
+| Check | Command | Result |
+| --- | --- | --- |
+| Python isolated suite | `.\.venv\Scripts\python.exe tests/run_isolated.py` | **274 passed, 2 warnings** (35.63s) |
+| JavaScript regression suite | `node --test tests/enquiry_search.test.cjs tests/chat_experience.test.cjs` | **16 passed, 0 failed** (202ms) |
+| **Total automated tests** | | **290 passed, 0 failed** |
+
+Both Gemini and OpenAI are mocked in automated tests; no paid API calls, live Pinecone calls or real SMTP emails were executed. `tests/conftest.py` isolates `OPENAI_API_KEY`, `OPENAI_MODEL` and `AI_FALLBACK_ENABLED` alongside Gemini, email, Pinecone and SQLite overrides. The two warnings are pre-existing upstream deprecations (`opentelemetry._logs` in `fastapi/telemetry/_api.py:10` and `StarletteDeprecationWarning` for `httpx` in `fastapi/testclient.py:1`).
+
+New test modules included in the 274-test suite:
+- `tests/test_model_upgrade.py` — Gemini 3.8 default model configuration, deprecated `temperature` removal and `ThinkingConfig` connection probe.
+- `tests/test_openai_provider.py` — OpenAI Responses API tool-calling loop, provider selection, credential isolation and `/api/settings` validation.
+- `tests/test_provider_fallback.py` — Opt-in cross-provider fallback triggers (`timeout`, `rate_limit`, `unavailable`, `connection`), exclusions (`auth`, `invalid_request`, `other`), pre-persistence guard, credential/deadline checks and provider metadata.
+
+## Live provider verification status
+
+| Path | Status | Evidence / Notes |
+| --- | --- | --- |
+| **Live Gemini** | **Verified (31 December 2026)** | SQLite enquiry `ENQ-20261231-0E4127DDC476` (`2026-12-31 00:20:50`): `execution_mode="gemini_agent"`, `is_mock=False`, `provider_used="gemini"`, `primary_provider="gemini"`, `fallback_used=False`, `fallback_reason=None`. Classified `Support` + `Billing` (`High`, `Negative`), routed to `Technical Support Department, Billing & Finance Department`, escalated (`status="Escalated"`). All **6 agent trace steps** recorded `status="success"`: `lookup_customer_history` (`9.5 ms`), `search_knowledge_base` (`680.71 ms`), `create_or_update_ticket` (`105.75 ms`), `route_to_department` (`120.95 ms`), `escalate_to_human` (`16.34 ms`), `policy_guardrail_check` (`12.83 ms`). Per-request model ID is not stored in `enquiries`. |
+| **Earlier live failure(s)** | **Unconfirmed cause (30 December 2026)** | `ENQ-20261230-B18AAF8C938C` (`21:58:51`) has `enquiries.execution_mode="local_fallback"` and 8 trace steps including `local_action_confirmation` (`warning`), with three `chat_requests` entries (`local_fallback`, `local_action_confirmation`, `gemini_agent`). `ENQ-20261230-335A1C7898BF` (`22:02:31`) has `enquiries.execution_mode="gemini_agent"`, 4 trace steps including `local_action_confirmation` (`warning`), `routed_to="No department routing required"`, and two `chat_requests` entries (`local_action_confirmation` with `provider_used="gemini"` and `human_escalation_required=False`, plus `gemini_agent` with `human_escalation_required=True`). Both lack saved server diagnostic log files, so their original live failure cause remains unconfirmed. |
+| **Live OpenAI** | **Unverified** | Mocked automated tests only (`tests/test_openai_provider.py`). No live OpenAI API test has been executed. |
+| **Live automatic provider fallback** | **Unverified** | Mocked automated tests only (`tests/test_provider_fallback.py`). No live cross-provider fallback test has been executed (`AI_FALLBACK_ENABLED` defaults to `False`). |
+
+---
+
+# Historical test snapshots
+
+## Historical snapshot — 28 December 2026 (prior milestone)
+
+Prior to commit `3ee871f`, the isolated suite recorded **221 Python tests** (2 dependency deprecation warnings) and **16 JavaScript tests**.
+
+## Historical snapshot — Local fallback validation (145 Python / 16 JS)
 
 The complete isolated Python suite passed **145 tests** with **2 dependency
 deprecation warnings**. The JavaScript suite passed **16 tests**.
@@ -91,7 +127,7 @@ assigned the same cause without their diagnostic logs.
 Live Gemini latency, real delivery and external integrations remain unverified.
 The historical results below describe earlier runs.
 
-# Test report ? current verification
+# Historical snapshot — 24 December 2026 (44 Python / 7 JS)
 
 On 24 December 2026, the isolated Python suite passed 44 tests with two dependency deprecation warnings. The JavaScript regression suite passed 7 tests. These suites were run in the preceding session and no application code changed afterward. Live integrations were not exercised.
 
