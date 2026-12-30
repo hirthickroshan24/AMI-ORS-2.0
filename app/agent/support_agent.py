@@ -45,6 +45,54 @@ class AgentServiceError(Exception):
         self.submission_state = "saved" if ticket_id else "unknown"
         self.diagnostic_id = diagnostic_id()
 
+# Provider failures that a different provider might not share. Auth and invalid-request
+# errors are deliberately excluded: they are configuration problems, and switching
+# providers would hide them.
+FALLBACK_ELIGIBLE_REASONS = frozenset({"timeout", "rate_limit", "unavailable", "connection"})
+MIN_FALLBACK_SECONDS = 5.0
+
+
+def _other_provider(name: str) -> str:
+    return "openai" if name == "gemini" else "gemini"
+
+
+def _classify_provider_failure(exc: BaseException) -> str:
+    """Coarse category for a provider error. Matches by class name and status code so this
+    module does not need to import either provider SDK."""
+    import httpx
+
+    if isinstance(exc, AgentServiceError):
+        if exc.timed_out:
+            return "timeout"
+        return {"quota": "rate_limit", "service_unavailable": "unavailable",
+                "connection": "connection"}.get(exc.kind, "other")
+    name = type(exc).__name__
+    if isinstance(exc, (TimeoutError, httpx.TimeoutException)) or name == "APITimeoutError":
+        return "timeout"
+    if name == "RateLimitError":
+        return "rate_limit"
+    if name == "InternalServerError":
+        return "unavailable"
+    if name == "APIConnectionError" or isinstance(exc, httpx.TransportError):
+        return "connection"
+    if name in ("AuthenticationError", "PermissionDeniedError"):
+        return "auth"
+    if name in ("BadRequestError", "NotFoundError", "UnprocessableEntityError"):
+        return "invalid_request"
+    code = getattr(exc, "code", None) or getattr(exc, "status_code", None)
+    if code == 408:
+        return "timeout"
+    if code == 429:
+        return "rate_limit"
+    if code in (500, 502, 503, 504):
+        return "unavailable"
+    if code in (401, 403):
+        return "auth"
+    if code in (400, 404, 422):
+        return "invalid_request"
+    return "other"
+
+
 AGENT_SYSTEM_PROMPT = """You are the AMI-ORS Autonomous Customer Support AI Agent.
 You have access to 5 tools and MUST dynamically select only the tools appropriate for the customer's inquiry:
 
@@ -172,11 +220,19 @@ class SupportAgent:
 
     def _run(self, req: ChatRequest, existing_ctx: Optional[AgentRunContext] = None) -> ChatResponse:
         settings = get_settings()
-        use_live_gemini = llm_client.is_live_gemini_available()
+        provider = (settings.LLM_PROVIDER or "gemini").strip().lower()
+        if provider not in ("gemini", "openai"):
+            provider = "gemini"
+        provider_label = "OpenAI" if provider == "openai" else "Gemini"
+        active_model = settings.OPENAI_MODEL if provider == "openai" else settings.GEMINI_MODEL
+        use_live = (
+            llm_client.is_live_openai_available() if provider == "openai"
+            else llm_client.is_live_gemini_available()
+        )
 
-        if use_live_gemini:
-            ctx = existing_ctx or AgentRunContext(req, execution_mode="gemini_agent")
-            ctx.execution_mode = "gemini_agent"
+        if use_live:
+            ctx = existing_ctx or AgentRunContext(req, execution_mode=f"{provider}_agent")
+            ctx.execution_mode = f"{provider}_agent"
             try:
                 if self._is_pure_greeting(req.message):
                     ctx.execution_mode = "local_greeting"
@@ -186,13 +242,19 @@ class SupportAgent:
                             ctx, "Hello! How can I help you today?",
                             is_mock=False, status_note="Local greeting",
                         )
-                res = self._run_gemini_agent(req, max_steps=settings.MAX_AGENT_STEPS, existing_ctx=ctx)
+                deadline_at = time.monotonic() + settings.AGENT_MAX_SECONDS
+                res, ctx, failure = self._run_with_fallback(req, provider, ctx, deadline_at)
+                if failure is not None:
+                    raise failure
+                used = res.provider_used or provider
+                used_label = "OpenAI" if used == "openai" else "Gemini"
+                used_model = settings.OPENAI_MODEL if used == "openai" else settings.GEMINI_MODEL
                 if res.execution_mode == "local_action_confirmation":
-                    llm_client.record_runtime_status(False, "Live Gemini response unavailable; saved actions retained")
+                    llm_client.record_runtime_status(False, f"Live {used_label} response unavailable; saved actions retained")
                 elif res.execution_mode == "local_timeout_fallback":
-                    llm_client.record_runtime_status(False, "Live Gemini response timed out")
+                    llm_client.record_runtime_status(False, f"Live {used_label} response timed out")
                 else:
-                    llm_client.record_runtime_status(True, f"Live Gemini Agent ({settings.GEMINI_MODEL})")
+                    llm_client.record_runtime_status(True, f"Live {used_label} Agent ({used_model})")
                 return res
             except Exception as exc:
                 log_failure("agent.greeting" if ctx.execution_mode == "local_greeting" else "agent.live", exc)
@@ -212,7 +274,7 @@ class SupportAgent:
                     reason = "limit" if kind == "step_limit" else "action" if kind == "ticket_action" else "service"
                     recovered = self._recover_completed_actions(ctx, reason=reason)
                     if recovered:
-                        llm_client.record_runtime_status(False, "Live Gemini response unavailable; saved actions retained")
+                        llm_client.record_runtime_status(False, f"Live {provider_label} response unavailable; saved actions retained")
                         return recovered
                 ticket_id = None
                 submission_state = "unknown"
@@ -244,7 +306,7 @@ class SupportAgent:
                     if fallback is not None:
                         llm_client.record_runtime_status(False, "Live service unavailable; local fallback used")
                         return fallback
-                message = "Live Gemini response timed out" if timed_out else "Live Gemini request failed"
+                message = f"Live {provider_label} response timed out" if timed_out else f"Live {provider_label} request failed"
                 logger.warning("%s", message)
                 llm_client.record_runtime_status(False, message)
                 error = AgentServiceError(timed_out, ticket_id, kind=kind,
@@ -418,18 +480,396 @@ class SupportAgent:
         ]
         return types.Tool(function_declarations=declarations)
 
+    @staticmethod
+    def _build_openai_tool_declarations():
+        """Same 5 tools as the Gemini declarations, in OpenAI Responses API function-tool format."""
+        return [
+            {
+                "type": "function",
+                "name": "search_knowledge_base",
+                "description": "Search company Knowledge Base (Customer Inquiry Policy, pricing, troubleshooting guides, and refund policy).",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "query": {"type": "string", "description": "Search query keywords."},
+                        "top_k": {"type": "integer", "description": "Number of chunks to return (1-5)."},
+                    },
+                    "required": ["query"],
+                },
+            },
+            {
+                "type": "function",
+                "name": "lookup_customer_history",
+                "description": "Look up prior customer tickets by email or specific enquiry ID (e.g., ENQ-...) to detect repeat issues or check status.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "user_email": {"type": "string", "description": "Customer email address."},
+                        "enquiry_id": {"type": "string", "description": "Optional specific ticket ID."},
+                    },
+                    "required": [],
+                },
+            },
+            {
+                "type": "function",
+                "name": "create_or_update_ticket",
+                "description": "Classify and save an actionable customer ticket in SQLite. Precedence: Complaint > Billing > Sales > Support > Other (use Support + Billing for factual login+billing issues without complaint language).",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "category": {"type": "string", "enum": ["Sales", "Support", "Complaint", "Billing", "Other"]},
+                        "secondary_category": {"type": "string", "enum": ["Sales", "Support", "Complaint", "Billing", "Other"]},
+                        "priority": {"type": "string", "enum": ["Low", "Medium", "High", "Urgent"]},
+                        "sentiment": {"type": "string", "enum": ["Positive", "Neutral", "Negative"]},
+                        "confidence": {"type": "number"},
+                        "summary": {"type": "string", "description": "Brief 1-line summary."},
+                        "reasoning": {"type": "string", "description": "Short policy justification."},
+                    },
+                    "required": ["category", "priority", "sentiment", "summary", "reasoning"],
+                },
+            },
+            {
+                "type": "function",
+                "name": "route_to_department",
+                "description": "Route a logged ticket to its corresponding department(s) matching the ticket's primary and secondary categories.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "departments": {
+                            "type": "array",
+                            "items": {"type": "string", "enum": ["Sales", "Support", "Complaint", "Billing", "Other"]},
+                        },
+                        "summary": {"type": "string", "description": "Actionable summary for the department team."},
+                    },
+                    "required": ["departments", "summary"],
+                },
+            },
+            {
+                "type": "function",
+                "name": "escalate_to_human",
+                "description": "Queue the ticket in the Human Review Escalation Queue for policy exceptions, repeat complaints, legal threats, low confidence, or manager requests.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "reason": {"type": "string", "description": "Clear policy reason for human escalation."},
+                        "urgency": {"type": "string", "enum": ["Low", "Medium", "High", "Urgent"]},
+                    },
+                    "required": ["reason", "urgency"],
+                },
+            },
+        ]
+
+    def _dispatch_live(self, req: ChatRequest, provider: str, ctx: AgentRunContext, deadline_at: float) -> ChatResponse:
+        settings = get_settings()
+        if provider == "openai":
+            return self._run_openai_agent(req, max_steps=settings.MAX_AGENT_STEPS, existing_ctx=ctx,
+                                          deadline_at=deadline_at)
+        return self._run_gemini_agent(req, max_steps=settings.MAX_AGENT_STEPS, existing_ctx=ctx,
+                                      deadline_at=deadline_at)
+
+    def _run_with_fallback(self, req: ChatRequest, primary: str, ctx: AgentRunContext, deadline_at: float):
+        """Run the selected provider, and at most one other provider if allowed.
+
+        Returns (response, final_ctx, failure). Exactly one of response or failure is set.
+        Each provider is attempted at most once per request.
+        """
+        try:
+            res = self._dispatch_live(req, primary, ctx, deadline_at)
+        except Exception as primary_exc:
+            reason = self._fallback_reason(primary_exc, ctx, primary, deadline_at)
+            if reason is None:
+                return None, ctx, primary_exc
+            secondary = _other_provider(primary)
+            # Fresh context for the second provider, but the same enquiry ID, so any
+            # ticket it saves is the same record and the request claim still applies.
+            ctx2 = AgentRunContext(req, execution_mode=f"{secondary}_agent")
+            ctx2.enquiry_id = ctx.enquiry_id
+            ctx2.tool_traces = list(ctx.tool_traces)
+            ctx2.step_counter = ctx.step_counter
+            self._record_fallback_step(ctx2, primary, secondary, reason)
+            logger.warning("AI provider fallback: %s -> %s (%s)", primary, secondary, reason)
+            try:
+                res = self._dispatch_live(req, secondary, ctx2, deadline_at)
+            except Exception as secondary_exc:
+                return None, ctx2, secondary_exc
+            res.primary_provider = primary
+            res.provider_used = secondary
+            res.fallback_used = True
+            res.fallback_reason = reason
+            return res, ctx2, None
+        res.primary_provider = primary
+        res.provider_used = primary
+        return res, ctx, None
+
+    def _fallback_reason(self, exc: BaseException, ctx: AgentRunContext, primary: str, deadline_at: float) -> Optional[str]:
+        """Return the failure category if fallback is allowed for this failure, otherwise None."""
+        if not get_settings().AI_FALLBACK_ENABLED:
+            return None
+        reason = _classify_provider_failure(exc)
+        if reason not in FALLBACK_ELIGIBLE_REASONS:
+            logger.warning("AI fallback not used: %s error is not recoverable by switching providers", reason)
+            return None
+        secondary = _other_provider(primary)
+        has_credentials = (llm_client.has_gemini_credentials() if secondary == "gemini"
+                           else llm_client.has_openai_credentials())
+        if not has_credentials:
+            logger.warning("AI fallback not used: %s credentials are not configured", secondary)
+            return None
+        if self._ticket_persisted(ctx):
+            logger.warning("AI fallback not used: a ticket was already saved in this request")
+            return None
+        if deadline_at - time.monotonic() < MIN_FALLBACK_SECONDS:
+            logger.warning("AI fallback not used: request time budget is nearly exhausted")
+            return None
+        return reason
+
+    def _ticket_persisted(self, ctx: AgentRunContext) -> bool:
+        """True if anything from this request may already have been saved. Fails closed."""
+        if ctx.ticket_logged or ctx.completed_actions:
+            return True
+        try:
+            return db_manager.get_enquiry(ctx.enquiry_id) is not None
+        except sqlite3.Error as exc:
+            log_failure("submission.verify", exc)
+            return True
+
+    @staticmethod
+    def _record_fallback_step(ctx: AgentRunContext, primary: str, secondary: str, reason: str) -> None:
+        ctx.step_counter += 1
+        ctx.tool_traces.append(AgentToolCallTrace(
+            step_index=ctx.step_counter, tool_name="provider_fallback", status="warning",
+            tool_output={"from_provider": primary, "to_provider": secondary, "reason": reason, "ticket_saved": False},
+            decision_summary=(f"Switched from {primary} to {secondary} after a recoverable {reason} error. "
+                              "No ticket had been saved, so nothing was duplicated."),
+        ))
+
+    def _run_openai_agent(
+        self, req: ChatRequest, max_steps: int = 6, existing_ctx: Optional[AgentRunContext] = None,
+        deadline_at: Optional[float] = None,
+    ) -> ChatResponse:
+        """OpenAI equivalent of _run_gemini_agent, using the Responses API function-calling loop.
+
+        Mirrors the Gemini loop's tool ordering, guardrails, caching, deadline handling and
+        idempotent recovery exactly. The specialised billing-workflow shortcut
+        (_run_billing_workflow) is Gemini-only in this phase; OpenAI handles those messages
+        through this same general tool-calling loop instead.
+        """
+        import openai
+
+        settings = get_settings()
+        model_name = settings.OPENAI_MODEL or "gpt-6.1-terra"
+        client = llm_client.get_openai_client()
+        ctx = existing_ctx or AgentRunContext(req, execution_mode="openai_agent")
+
+        deadline = deadline_at if deadline_at is not None else time.monotonic() + settings.AGENT_MAX_SECONDS
+        with timed_stage("agent.history"):
+            history_text = memory_store.format_history_prompt(req.session_id)
+        initial_prompt = (
+            f"Conversation History:\n{history_text}\n\n"
+            f"Customer Name: {req.user_name}\n"
+            f"Customer Email: {req.user_email}\n"
+            f"Assigned Reference ID (used only if a ticket is logged): {ctx.enquiry_id}\n"
+            f"Customer Message: \"\"\"{req.message}\"\"\"\n\n"
+            "Select the appropriate tools dynamically, provide actionable grounded guidance, and report only verified tool results."
+        )
+
+        input_items: List[Any] = [{"role": "user", "content": initial_prompt}]
+        tools = self._build_openai_tool_declarations()
+
+        final_reply: Optional[str] = None
+        read_cache = {}
+        manager_complaint = self._is_manager_complaint(req.message)
+        ambiguous_request = classifier_service.is_ambiguous_request(req.message)
+        informational_question = classifier_service.is_purely_informational_question(req.message)
+        action_order = {"create_or_update_ticket": 1, "route_to_department": 2, "escalate_to_human": 3}
+
+        for _ in range(max_steps):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                recovered = self._recover_completed_actions(ctx)
+                if recovered:
+                    return recovered
+                raise AgentServiceError(timed_out=True)
+            try:
+                with timed_stage("openai.generate"):
+                    response = client.with_options(timeout=max(1.0, min(settings.OPENAI_TIMEOUT_SECONDS, remaining))).responses.create(
+                        model=model_name,
+                        instructions=AGENT_SYSTEM_PROMPT,
+                        input=input_items,
+                        tools=tools,
+                        store=False,
+                    )
+            except (openai.APITimeoutError,) as exc:
+                recovered = self._recover_completed_actions(ctx, reason="service")
+                if recovered:
+                    return recovered
+                raise AgentServiceError(timed_out=True) from exc
+            except openai.RateLimitError as exc:
+                recovered = self._recover_completed_actions(ctx, reason="service")
+                if recovered:
+                    return recovered
+                raise AgentServiceError(kind="quota") from exc
+            except openai.APIConnectionError as exc:
+                recovered = self._recover_completed_actions(ctx, reason="service")
+                if recovered:
+                    return recovered
+                raise AgentServiceError(kind="connection") from exc
+            except openai.InternalServerError as exc:
+                recovered = self._recover_completed_actions(ctx, reason="service")
+                if recovered:
+                    return recovered
+                raise AgentServiceError(kind="service_unavailable") from exc
+
+            if time.monotonic() >= deadline:
+                recovered = self._recover_completed_actions(ctx)
+                if recovered:
+                    return recovered
+                raise AgentServiceError(timed_out=True)
+
+            output_items = list(response.output or [])
+            if not output_items:
+                raise AgentServiceError(kind="empty_response")
+
+            function_calls = [
+                (position, item)
+                for position, item in enumerate(output_items)
+                if getattr(item, "type", None) == "function_call"
+            ]
+
+            if not function_calls:
+                text_parts = [
+                    content.text
+                    for item in output_items
+                    if getattr(item, "type", None) == "message"
+                    for content in (getattr(item, "content", None) or [])
+                    if getattr(content, "type", None) == "output_text" and getattr(content, "text", None)
+                ]
+                final_reply = "\n".join(text_parts).strip()
+                if manager_complaint and final_reply:
+                    try:
+                        final_reply = self._complete_manager_complaint(ctx)
+                    except (RuntimeError, AgentServiceError):
+                        recovered = self._recover_completed_actions(ctx, reason="action")
+                        if recovered:
+                            return recovered
+                        raise
+                elif not final_reply:
+                    raise AgentServiceError(kind="empty_response")
+                break
+
+            input_items.extend(output_items)
+            response_items = []
+            escalation_saved = False
+            ordered_calls = sorted(function_calls, key=lambda pair: action_order.get(pair[1].name, 0))
+            for position, fc in ordered_calls:
+                if time.monotonic() >= deadline:
+                    if escalation_saved:
+                        break
+                    raise AgentServiceError(timed_out=True)
+                fn_name = fc.name
+                fn_args = json.loads(fc.arguments) if fc.arguments else {}
+                if ambiguous_request and fn_name in ("create_or_update_ticket", "route_to_department", "escalate_to_human"):
+                    tool_result = {
+                        "error": "Request is too vague to create a ticket. Ask the customer for specific details first."
+                    }
+                    response_items.append((position, {
+                        "type": "function_call_output", "call_id": fc.call_id,
+                        "output": json.dumps({"result": tool_result}),
+                    }))
+                    continue
+                if informational_question and fn_name in ("create_or_update_ticket", "route_to_department", "escalate_to_human"):
+                    tool_result = {
+                        "error": (
+                            "This is a purely informational question. Do not create a ticket, route to a department, "
+                            "or escalate. Answer directly using retrieved knowledge base content."
+                        )
+                    }
+                    response_items.append((position, {
+                        "type": "function_call_output", "call_id": fc.call_id,
+                        "output": json.dumps({"result": tool_result}),
+                    }))
+                    continue
+                if manager_complaint and fn_name in ("route_to_department", "escalate_to_human") and not ctx.ticket_logged:
+                    continue
+                if manager_complaint and fn_name == "create_or_update_ticket" and not ctx.ticket_logged:
+                    detected_sec = classifier_service.detect_secondary_intent_for_complaint(req.message)
+                    priority_val = classifier_service.complaint_priority_for_message(req.message).value
+                    fn_args.update(category="Complaint", priority=priority_val, sentiment="Negative")
+                    if not fn_args.get("secondary_category") and detected_sec:
+                        fn_args["secondary_category"] = detected_sec.value
+                cache_key = (fn_name, json.dumps(fn_args, sort_keys=True))
+                if fn_name in {"search_knowledge_base", "lookup_customer_history"} and cache_key in read_cache:
+                    tool_result = read_cache[cache_key]
+                else:
+                    try:
+                        with timed_stage("agent.tool"):
+                            tool_result = agent_toolbox.execute_tool(ctx, fn_name, fn_args, is_mock=False)
+                    except RuntimeError:
+                        if fn_name in ("create_or_update_ticket", "route_to_department", "escalate_to_human"):
+                            recovered = self._recover_completed_actions(ctx, reason="action")
+                            if recovered:
+                                return recovered
+                        raise
+                    if fn_name in {"search_knowledge_base", "lookup_customer_history"} and "error" not in tool_result:
+                        read_cache[cache_key] = tool_result
+                if (fn_name == "escalate_to_human" and tool_result.get("escalated") is True
+                        and ctx.category == CategoryEnum.COMPLAINT):
+                    escalation_saved = True
+                if time.monotonic() >= deadline and not escalation_saved:
+                    recovered = self._recover_completed_actions(ctx, reason="action")
+                    if recovered:
+                        return recovered
+                    raise AgentServiceError(timed_out=True)
+                response_items.append((position, {
+                    "type": "function_call_output", "call_id": fc.call_id,
+                    "output": json.dumps({"result": tool_result}),
+                }))
+                if escalation_saved:
+                    break
+
+            if escalation_saved:
+                try:
+                    final_reply = self._complete_manager_complaint(ctx) if manager_complaint else self._complaint_confirmation(ctx)
+                except (RuntimeError, AgentServiceError):
+                    recovered = self._recover_completed_actions(ctx, reason="action")
+                    if recovered:
+                        return recovered
+                    raise
+                break
+            if manager_complaint:
+                try:
+                    final_reply = self._complete_manager_complaint(ctx)
+                except (RuntimeError, AgentServiceError):
+                    recovered = self._recover_completed_actions(ctx, reason="action")
+                    if recovered:
+                        return recovered
+                    raise
+                break
+            input_items.extend(part for _, part in sorted(response_items, key=lambda pair: pair[0]))
+
+        if not final_reply:
+            recovered = self._recover_completed_actions(ctx, reason="limit")
+            if recovered:
+                return recovered
+            raise AgentServiceError(kind="step_limit")
+
+        final_reply = self._apply_policy_guardrails(ctx, final_reply, is_mock=False)
+        with timed_stage("agent.finalize"):
+            return self._finalize_response(ctx, final_reply, is_mock=False, status_note=f"Live OpenAI Agent ({model_name})")
+
     def _run_gemini_agent(
-        self, req: ChatRequest, max_steps: int = 6, existing_ctx: Optional[AgentRunContext] = None
+        self, req: ChatRequest, max_steps: int = 6, existing_ctx: Optional[AgentRunContext] = None,
+        deadline_at: Optional[float] = None,
     ) -> ChatResponse:
         from google.genai import types
         import httpx
 
         settings = get_settings()
-        model_name = settings.GEMINI_MODEL or "gemini-2.5-flash"
+        model_name = settings.GEMINI_MODEL or "gemini-3.8-flash"
         client = llm_client.get_genai_client()
         ctx = existing_ctx or AgentRunContext(req, execution_mode="gemini_agent")
 
-        deadline = time.monotonic() + settings.AGENT_MAX_SECONDS
+        deadline = deadline_at if deadline_at is not None else time.monotonic() + settings.AGENT_MAX_SECONDS
         if self._is_access_billing_request(req.message):
             return self._run_billing_workflow(req, ctx, client, model_name, settings, deadline)
         if self._is_invoice_duplicate_request(req.message):
@@ -466,7 +906,6 @@ class SupportAgent:
             tool_config = types.GenerateContentConfig(
                 system_instruction=AGENT_SYSTEM_PROMPT,
                 tools=tools,
-                temperature=0.2,
                 automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
                 http_options=types.HttpOptions(
                     timeout=max(1, int(min(settings.GEMINI_TIMEOUT_SECONDS, remaining) * 1000)),
@@ -807,7 +1246,7 @@ class SupportAgent:
         )
         config = types.GenerateContentConfig(
             system_instruction=("You are a customer support assistant. Ground policy details in the supplied knowledge. "
-                                "Never invent actions, promises, prices or policy exceptions."), temperature=0.2,
+                                "Never invent actions, promises, prices or policy exceptions."),
             response_mime_type="application/json", response_schema=MultiIntentPlan,
             max_output_tokens=1200,
             http_options=types.HttpOptions(

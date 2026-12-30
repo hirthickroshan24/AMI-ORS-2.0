@@ -124,6 +124,19 @@ function toggleSidebar() {
     document.getElementById("sidebar").classList.toggle("open");
 }
 
+function providerDisplayName(meta) {
+    return meta.provider_used === "openai" ? "OpenAI" : "Gemini";
+}
+
+function providerLiveTag(meta) {
+    const used = providerDisplayName(meta).toUpperCase();
+    if (meta.fallback_used) {
+        const from = meta.primary_provider === "openai" ? "OPENAI" : "GEMINI";
+        return `${used} LIVE (FALLBACK FROM ${from})`;
+    }
+    return `${used} LIVE`;
+}
+
 async function refreshHealthBanner(forceVerify = false) {
     const modePill = document.getElementById("header-mode-pill");
     const modeText = document.getElementById("header-mode-text");
@@ -137,12 +150,24 @@ async function refreshHealthBanner(forceVerify = false) {
         const h = await res.json();
         if (Number.isFinite(h.chat_timeout_ms) && h.chat_timeout_ms > 0) chatTimeoutMs = h.chat_timeout_ms;
 
-        const modelName = h.gemini_model || "gemini-2.5-flash";
+        const usingOpenAI = h.llm_provider === "openai";
+        const modelName = usingOpenAI ? (h.openai_model || "gpt-6.1-terra") : (h.gemini_model || "gemini-3.8-flash");
+        const providerLabel = usingOpenAI ? "OpenAI" : "Gemini";
         if (sidebarModel) sidebarModel.textContent = modelName;
         if (sidebarEmail) sidebarEmail.textContent = (h.email_mode || "mock").toUpperCase();
         if (emailPill) emailPill.textContent = `Email: ${(h.email_mode || "mock").toUpperCase()}`;
 
-        if (h.gemini_connected && !h.offline_mock_mode) {
+        if (usingOpenAI) {
+            if (h.openai_configured && !h.offline_mock_mode) {
+                modePill.className = "status-pill is-live";
+                modeText.textContent = `OpenAI configured • ${modelName}`;
+                modePill.title = "OPENAI_API_KEY is configured. Use \"Test OpenAI\" in Settings to verify connectivity.";
+            } else {
+                modePill.className = "status-pill is-mock";
+                modeText.textContent = `Offline Mock • ${modelName}`;
+                modePill.title = "Running in Offline Mock Simulation mode, or OPENAI_API_KEY is not configured.";
+            }
+        } else if (h.gemini_connected && !h.offline_mock_mode) {
             modePill.className = "status-pill is-live";
             modeText.textContent = `Gemini Live • ${modelName}`;
             modePill.title = h.gemini_status_message || "Connected to Google Gemini";
@@ -366,13 +391,13 @@ async function handleChatSubmit(e) {
             step => step.tool_name === "local_action_confirmation" && step.tool_output?.partial);
         document.getElementById("trace-enquiry-id").textContent = data.ticket_logged ? data.enquiry_id : localGreeting ? "DIRECT REPLY" : "DIRECT KB";
         const totalMs = (data.agent_steps || []).reduce((a, c) => a + (c.duration_ms || 0), 0).toFixed(0);
-        const modeTag = partialConfirmation ? "PARTIAL ACTION CONFIRMATION" : localFallback ? "LOCAL FALLBACK" : actionConfirmation ? "CONFIRMED ACTIONS" : timeoutFallback ? "LOCAL TIMEOUT FALLBACK" : localGreeting ? "LOCAL GREETING" : data.is_mock ? "OFFLINE MOCK" : "GEMINI LIVE";
+        const modeTag = partialConfirmation ? "PARTIAL ACTION CONFIRMATION" : localFallback ? "LOCAL FALLBACK" : actionConfirmation ? "CONFIRMED ACTIONS" : timeoutFallback ? "LOCAL TIMEOUT FALLBACK" : localGreeting ? "LOCAL GREETING" : data.is_mock ? "OFFLINE MOCK" : providerLiveTag(data);
         document.getElementById("pipeline-status-text").textContent =
             `${modeTag} • ${data.agent_steps.length} steps in ${totalMs}ms • ${data.routed_to}`;
 
         appendChatMessage(
             "assistant",
-            partialConfirmation ? "Support Agent (Partial Action Confirmation)" : localFallback ? "Support Agent (Local Fallback)" : actionConfirmation ? "Support Agent (Action Confirmation)" : timeoutFallback ? "Support Agent (Local Timeout Fallback)" : localGreeting ? "Support Agent" : data.is_mock ? "Support Agent (Offline Mock)" : "Gemini Support Agent",
+            partialConfirmation ? "Support Agent (Partial Action Confirmation)" : localFallback ? "Support Agent (Local Fallback)" : actionConfirmation ? "Support Agent (Action Confirmation)" : timeoutFallback ? "Support Agent (Local Timeout Fallback)" : localGreeting ? "Support Agent" : data.is_mock ? "Support Agent (Offline Mock)" : `${providerDisplayName(data)} Support Agent${data.fallback_used ? " (fallback)" : ""}`,
             data.reply,
             data
         );
@@ -524,7 +549,7 @@ function appendChatMessage(role, sender, text, meta = null) {
             ? `<span class="pill pill-indigo">Local greeting</span>`
             : meta.is_mock
             ? `<span class="pill pill-mock">Mock Simulation</span>`
-            : `<span class="pill pill-teal">Gemini Live</span>`;
+            : `<span class="pill pill-teal">${escapeHtml(providerLiveTag(meta))}</span>`;
 
         if (meta.ticket_logged) {
             metaFactsHtml = `
@@ -846,9 +871,13 @@ async function loadSettingsIntoForm() {
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const data = await res.json();
 
-        document.getElementById("cfg-gemini-model").value = data.GEMINI_MODEL || "gemini-2.5-flash";
+        document.getElementById("cfg-llm-provider").value = data.LLM_PROVIDER || "gemini";
+        document.getElementById("cfg-ai-fallback").value = data.AI_FALLBACK_ENABLED ? "True" : "False";
+        document.getElementById("cfg-gemini-model").value = data.GEMINI_MODEL || "gemini-3.8-flash";
         document.getElementById("cfg-offline-mock").value = data.OFFLINE_MOCK_MODE ? "True" : "False";
         document.getElementById("cfg-gemini-key-status").textContent = data.GEMINI_API_KEY_SET ? "(Key Configured)" : "(Not Set)";
+        document.getElementById("cfg-openai-model").value = data.OPENAI_MODEL || "gpt-6.1-terra";
+        document.getElementById("cfg-openai-key-status").textContent = data.OPENAI_API_KEY_SET ? "(Key Configured)" : "(Not Set)";
         document.getElementById("cfg-pinecone-key-status").textContent = data.PINECONE_API_KEY_SET ? "(Key Configured)" : "(Not Set)";
         document.getElementById("cfg-pinecone-index").value = data.PINECONE_INDEX_NAME || "customer-support-kb";
         document.getElementById("cfg-email-mode").value = data.EMAIL_MODE || "mock";
@@ -866,8 +895,10 @@ async function loadSettingsIntoForm() {
 async function saveSettings() {
     const payload = {
         settings: {
-            LLM_PROVIDER: "gemini",
-            GEMINI_MODEL: document.getElementById("cfg-gemini-model").value.trim() || "gemini-2.5-flash",
+            LLM_PROVIDER: document.getElementById("cfg-llm-provider").value,
+            AI_FALLBACK_ENABLED: document.getElementById("cfg-ai-fallback").value,
+            GEMINI_MODEL: document.getElementById("cfg-gemini-model").value.trim() || "gemini-3.8-flash",
+            OPENAI_MODEL: document.getElementById("cfg-openai-model").value.trim() || "gpt-6.1-terra",
             OFFLINE_MOCK_MODE: document.getElementById("cfg-offline-mock").value,
             PINECONE_INDEX_NAME: document.getElementById("cfg-pinecone-index").value.trim(),
             EMAIL_MODE: document.getElementById("cfg-email-mode").value,
@@ -882,6 +913,9 @@ async function saveSettings() {
 
     const geminiKey = document.getElementById("cfg-gemini-key").value.trim();
     if (geminiKey) payload.settings.GEMINI_API_KEY = geminiKey;
+
+    const openaiKey = document.getElementById("cfg-openai-key").value.trim();
+    if (openaiKey) payload.settings.OPENAI_API_KEY = openaiKey;
 
     const pineconeKey = document.getElementById("cfg-pinecone-key").value.trim();
     if (pineconeKey) payload.settings.PINECONE_API_KEY = pineconeKey;

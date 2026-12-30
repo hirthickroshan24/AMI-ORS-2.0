@@ -353,6 +353,22 @@
                         <div class="card-body" style="display:flex; flex-direction:column; gap:18px;">
                             <div id="settings-status-msg" hidden class="alert-banner"></div>
 
+                            <div class="card" style="background:var(--card-subtle);">
+                                <div class="card-body" style="display:flex; flex-direction:column; gap:10px;">
+                                    <label class="field-label" for="cfg-llm-provider">Active AI Provider (used by the support agent's tool-calling loop)</label>
+                                    <select id="cfg-llm-provider" class="select">
+                                        <option value="gemini">Google Gemini</option>
+                                        <option value="openai">OpenAI</option>
+                                    </select>
+                                    <label class="field-label" for="cfg-ai-fallback">Automatic Fallback</label>
+                                    <select id="cfg-ai-fallback" class="select">
+                                        <option value="False">Off (recommended): use only the selected provider</option>
+                                        <option value="True">On: switch provider on timeout, rate limit or outage, before any ticket is saved</option>
+                                    </select>
+                                    <p class="card-subtitle" style="margin:0;">Knowledge-base search and embeddings always use Gemini, regardless of this choice. Authentication and invalid-request errors never switch providers.</p>
+                                </div>
+                            </div>
+
                             <div class="grid-2">
                                 <!-- Gemini Card -->
                                 <div class="card" style="background:var(--card-subtle);">
@@ -363,17 +379,17 @@
                                     <div class="card-body" style="display:flex; flex-direction:column; gap:12px;">
                                         <div>
                                             <label class="field-label" for="cfg-gemini-model">Gemini Model</label>
-                                            <input id="cfg-gemini-model" list="gemini-model-options" class="input" placeholder="gemini-2.5-flash">
+                                            <input id="cfg-gemini-model" list="gemini-model-options" class="input" placeholder="gemini-3.8-flash">
                                             <datalist id="gemini-model-options">
-                                                <option value="gemini-2.5-flash"></option>
-                                                <option value="gemini-2.5-flash-lite"></option>
-                                                <option value="gemini-2.0-flash"></option>
+                                                <option value="gemini-3.8-flash"></option>
+                                                <option value="gemini-3.6-flash"></option>
+                                                <option value="gemini-3.5-flash-lite"></option>
                                             </datalist>
                                         </div>
                                         <div>
                                             <label class="field-label" for="cfg-offline-mock">Execution Mode</label>
                                             <select id="cfg-offline-mock" class="select">
-                                                <option value="False">Live Gemini Agent (auto-falls back if offline)</option>
+                                                <option value="False">Live Agent (auto-falls back to offline if unreachable)</option>
                                                 <option value="True">Force Offline Mock Simulation</option>
                                             </select>
                                         </div>
@@ -381,6 +397,29 @@
                                             <label class="field-label" for="cfg-gemini-key">Gemini API Key <span id="cfg-gemini-key-status" style="font-weight:400; color:var(--text-muted);"></span></label>
                                             <input id="cfg-gemini-key" type="password" class="input" placeholder="Leave blank to keep existing key">
                                         </div>
+                                    </div>
+                                </div>
+
+                                <!-- OpenAI Card -->
+                                <div class="card" style="background:var(--card-subtle);">
+                                    <div class="card-header">
+                                        <h4 class="card-title" style="font-size:13.5px;">1b. OpenAI (Responses API)</h4>
+                                        <button type="button" onclick="testConnection('openai', this)" class="btn btn-secondary btn-sm">Test OpenAI</button>
+                                    </div>
+                                    <div class="card-body" style="display:flex; flex-direction:column; gap:12px;">
+                                        <div>
+                                            <label class="field-label" for="cfg-openai-model">OpenAI Model</label>
+                                            <input id="cfg-openai-model" list="openai-model-options" class="input" placeholder="gpt-6.1-terra">
+                                            <datalist id="openai-model-options">
+                                                <option value="gpt-6.1-terra"></option>
+                                                <option value="gpt-6.2-sol"></option>
+                                            </datalist>
+                                        </div>
+                                        <div>
+                                            <label class="field-label" for="cfg-openai-key">OpenAI API Key <span id="cfg-openai-key-status" style="font-weight:400; color:var(--text-muted);"></span></label>
+                                            <input id="cfg-openai-key" type="password" class="input" placeholder="Leave blank to keep existing key">
+                                        </div>
+                                        <p class="card-subtitle" style="margin:0;">Used only when the Active AI Provider above is set to OpenAI.</p>
                                     </div>
                                 </div>
 

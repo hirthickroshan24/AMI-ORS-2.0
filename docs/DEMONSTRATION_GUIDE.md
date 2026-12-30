@@ -7,7 +7,7 @@ Use this 5-minute script when presenting **AMI-ORS 2.0** to faculty or Wipro CPP
 ## 1. Pre-Demo Verification (1 Minute Before Presenting)
 1. Confirm `python run.py` is running cleanly on `http://127.0.0.1:8000`.
 2. Open the dashboard and check the **top navbar pill**:
-   - Shows `Gemini Live (gemini-2.5-flash)` if your fresh `GEMINI_API_KEY` is configured, OR `Offline Mock Simulation` if running offline.
+   - Shows `Gemini Live (gemini-3.8-flash)` if your fresh `GEMINI_API_KEY` is configured, OR `Offline Mock Simulation` if running offline.
    - Shows `Email: MOCK` (confirming safe mock alerts).
 
 ---

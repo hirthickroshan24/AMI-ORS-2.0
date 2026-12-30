@@ -13,6 +13,10 @@ requests>=2.32.3
 # Google Gemini (Modern Official SDK)
 google-genai>=1.0.0
 
+# OpenAI (optional alternative provider; pinned below v2 since the Responses API
+# shapes this code relies on were not re-verified against the newer major release)
+openai>=1.60.0,<2.0.0
+
 # Vector Database & Document Processing
 pinecone>=5.4.0
 pypdf>=5.0.0

@@ -16,13 +16,23 @@ Returns current runtime configuration (without exposing secrets).
   "status": "ok",
   "version": "2.0.0",
   "llm_provider": "gemini",
-  "gemini_model": "gemini-2.5-flash",
+  "gemini_model": "gemini-3.8-flash",
   "live_gemini_configured": false,
+  "openai_model": "gpt-6.1-terra",
+  "openai_configured": false,
   "offline_mock_mode": true,
   "email_mode": "mock",
   "database": "sqlite"
 }
 ```
+
+Chat responses include `provider_used` (the provider that produced the reply), `primary_provider` (the provider selected in Settings), `fallback_used` (true only when the secondary provider answered) and `fallback_reason` (`timeout`, `rate_limit`, `unavailable` or `connection`). Fallback runs only when `AI_FALLBACK_ENABLED=True`, only before any ticket is saved, and at most once per provider per request.
+
+`llm_provider` reflects the active `LLM_PROVIDER` setting (`gemini` or `openai`) and names which
+provider the agent's tool-calling loop uses. Knowledge-base search and embeddings always use
+Gemini, regardless of this setting. `openai_configured` only reports whether `OPENAI_API_KEY` is
+set; it does not make a live API call. Use `POST /api/settings/test-connection` with
+`{"service": "openai"}` to perform a single live handshake on demand.
 
 ---
 

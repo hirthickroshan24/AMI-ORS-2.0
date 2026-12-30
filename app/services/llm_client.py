@@ -32,18 +32,34 @@ class LLMClient:
         self._cached_connected = connected
         self._cached_message = message
 
+    def has_gemini_credentials(self) -> bool:
+        self.settings = get_settings()
+        return bool(self.settings.GEMINI_API_KEY and self.settings.GEMINI_API_KEY.strip())
+
+    def has_openai_credentials(self) -> bool:
+        self.settings = get_settings()
+        return bool(self.settings.OPENAI_API_KEY and self.settings.OPENAI_API_KEY.strip())
+
     def is_live_gemini_available(self) -> bool:
+        # Provider-agnostic on purpose: classification, RAG and embeddings always use Gemini,
+        # even when the agent's tool loop is set to OpenAI. Only the key and offline mode matter here.
         self.settings = get_settings()
         if self.settings.OFFLINE_MOCK_MODE:
             return False
-        if (self.settings.LLM_PROVIDER or "gemini").lower() != "gemini":
+        return self.has_gemini_credentials()
+
+    def is_live_openai_available(self) -> bool:
+        self.settings = get_settings()
+        if self.settings.OFFLINE_MOCK_MODE:
             return False
-        return bool(self.settings.GEMINI_API_KEY and self.settings.GEMINI_API_KEY.strip())
+        if (self.settings.LLM_PROVIDER or "gemini").lower() != "openai":
+            return False
+        return bool(self.settings.OPENAI_API_KEY and self.settings.OPENAI_API_KEY.strip())
 
     def get_verified_status(self, force_check: bool = False) -> Dict[str, Any]:
         """Returns accurate Gemini connectivity status, probing once per config change if key is present."""
         self.settings = get_settings()
-        model_name = self.settings.GEMINI_MODEL or "gemini-2.5-flash"
+        model_name = self.settings.GEMINI_MODEL or "gemini-3.8-flash"
 
         if self.settings.OFFLINE_MOCK_MODE:
             return {
@@ -100,6 +116,17 @@ class LLMClient:
             ),
         )
 
+    def get_openai_client(self):
+        from openai import OpenAI
+        self.settings = get_settings()
+        if not self.settings.OPENAI_API_KEY:
+            raise ValueError("OPENAI_API_KEY is not configured.")
+        return OpenAI(
+            api_key=self.settings.OPENAI_API_KEY.strip(),
+            timeout=self.settings.OPENAI_TIMEOUT_SECONDS,
+            max_retries=0,
+        )
+
     def get_completion(
         self,
         prompt: str,
@@ -107,7 +134,7 @@ class LLMClient:
         temperature: float = 0.3,
     ) -> Dict[str, Any]:
         self.settings = get_settings()
-        model_name = self.settings.GEMINI_MODEL or "gemini-2.5-flash"
+        model_name = self.settings.GEMINI_MODEL or "gemini-3.8-flash"
 
         if self.is_live_gemini_available():
             try:
@@ -119,7 +146,8 @@ class LLMClient:
                     contents=prompt,
                     config=types.GenerateContentConfig(
                         system_instruction=system_prompt,
-                        temperature=temperature,
+                        # temperature is accepted for backward compatibility but not sent:
+                        # Google deprecated sampling parameters for Gemini 3.x models.
                     ),
                 )
                 text = (response.text or "").strip()
@@ -187,12 +215,15 @@ class LLMClient:
         try:
             from google.genai import types
 
-            model_name = self.settings.GEMINI_MODEL or "gemini-2.5-flash"
+            model_name = self.settings.GEMINI_MODEL or "gemini-3.8-flash"
             client = self.get_genai_client()
             res = client.models.generate_content(
                 model=model_name,
                 contents="Reply with OK",
-                config=types.GenerateContentConfig(max_output_tokens=8, temperature=0.0),
+                config=types.GenerateContentConfig(
+                    max_output_tokens=256,
+                    thinking_config=types.ThinkingConfig(thinking_level="low"),
+                ),
             )
             msg = f"Connected to Gemini model '{model_name}' successfully."
             self.record_runtime_status(True, msg)
@@ -207,6 +238,44 @@ class LLMClient:
             self.record_runtime_status(False, msg)
             return {
                 "service": "Google Gemini (google-genai)",
+                "connected": False,
+                "message": msg,
+            }
+
+    def test_openai_connection(self) -> Dict[str, Any]:
+        """Live, single-call handshake for the OpenAI provider. Only runs when explicitly triggered
+        (POST /api/settings/test-connection with service="openai"), never automatically."""
+        self.settings = get_settings()
+        if self.settings.OFFLINE_MOCK_MODE:
+            return {
+                "service": "OpenAI (Responses API)",
+                "connected": False,
+                "message": "OFFLINE_MOCK_MODE=True is enabled. Disable it to test live OpenAI API calls.",
+            }
+        if not self.settings.OPENAI_API_KEY:
+            return {
+                "service": "OpenAI (Responses API)",
+                "connected": False,
+                "message": "OPENAI_API_KEY is not configured in .env.",
+            }
+        try:
+            model_name = self.settings.OPENAI_MODEL or "gpt-6.1-terra"
+            client = self.get_openai_client()
+            res = client.responses.create(model=model_name, input="Reply with OK", store=False)
+            sample = (getattr(res, "output_text", None) or "").strip()[:30]
+            msg = f"Connected to OpenAI model '{model_name}' successfully."
+            self.record_runtime_status(True, msg)
+            return {
+                "service": "OpenAI (Responses API)",
+                "connected": True,
+                "message": msg,
+                "details": {"model": model_name, "sample": sample},
+            }
+        except Exception as e:
+            msg = f"OpenAI API handshake failed: {type(e).__name__}: {str(e)[:180]}"
+            self.record_runtime_status(False, msg)
+            return {
+                "service": "OpenAI (Responses API)",
                 "connected": False,
                 "message": msg,
             }

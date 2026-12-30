@@ -53,6 +53,9 @@ ALLOWED_SETTING_KEYS = {
     "GEMINI_API_KEY",
     "GEMINI_MODEL",
     "EMBEDDING_MODEL",
+    "OPENAI_API_KEY",
+    "OPENAI_MODEL",
+    "AI_FALLBACK_ENABLED",
     "OFFLINE_MOCK_MODE",
     "PINECONE_API_KEY",
     "PINECONE_INDEX_NAME",
@@ -91,15 +94,21 @@ async def favicon():
 async def health_check(verify: bool = Query(False)):
     curr = get_settings()
     gemini_status = await run_in_threadpool(llm_client.get_verified_status, verify)
+    active_provider = (curr.LLM_PROVIDER or "gemini").strip().lower()
+    if active_provider not in ("gemini", "openai"):
+        active_provider = "gemini"
     return {
         "status": "ok",
         "version": "2.0.0",
-        "llm_provider": "gemini",
+        "llm_provider": active_provider,
         "gemini_model": curr.GEMINI_MODEL,
         "gemini_connected": gemini_status["connected"],
         "gemini_mode": gemini_status["mode"],
         "gemini_status_message": gemini_status["message"],
         "live_gemini_configured": gemini_status["connected"],
+        "openai_model": curr.OPENAI_MODEL,
+        "openai_configured": bool(curr.OPENAI_API_KEY and curr.OPENAI_API_KEY.strip()),
+        "ai_fallback_enabled": curr.AI_FALLBACK_ENABLED,
         "offline_mock_mode": curr.OFFLINE_MOCK_MODE,
         "chat_timeout_ms": max(75000, (curr.AGENT_MAX_SECONDS + 30) * 1000),
         "email_mode": (curr.EMAIL_MODE or "mock").lower(),
@@ -275,11 +284,17 @@ class UpdateSettingsRequest(BaseModel):
 @app.get("/api/settings")
 async def get_current_settings():
     curr = get_settings()
+    provider = (curr.LLM_PROVIDER or "gemini").strip().lower()
+    if provider not in ("gemini", "openai"):
+        provider = "gemini"
     return {
-        "LLM_PROVIDER": "gemini",
+        "LLM_PROVIDER": provider,
         "GEMINI_API_KEY_SET": bool(curr.GEMINI_API_KEY),
         "GEMINI_MODEL": curr.GEMINI_MODEL,
         "EMBEDDING_MODEL": curr.EMBEDDING_MODEL,
+        "OPENAI_API_KEY_SET": bool(curr.OPENAI_API_KEY),
+        "OPENAI_MODEL": curr.OPENAI_MODEL,
+        "AI_FALLBACK_ENABLED": curr.AI_FALLBACK_ENABLED,
         "OFFLINE_MOCK_MODE": curr.OFFLINE_MOCK_MODE,
         "PINECONE_API_KEY_SET": bool(curr.PINECONE_API_KEY),
         "PINECONE_INDEX_NAME": curr.PINECONE_INDEX_NAME,
@@ -310,6 +325,12 @@ async def update_settings(
     invalid_keys = [k for k in req.settings.keys() if k not in ALLOWED_SETTING_KEYS]
     if invalid_keys:
         raise HTTPException(status_code=400, detail=f"Unsupported configuration keys: {invalid_keys}")
+    provider_value = req.settings.get("LLM_PROVIDER")
+    if provider_value is not None and provider_value.strip().lower() not in ("gemini", "openai"):
+        raise HTTPException(status_code=400, detail="LLM_PROVIDER must be 'gemini' or 'openai'.")
+    fallback_value = req.settings.get("AI_FALLBACK_ENABLED")
+    if fallback_value is not None and str(fallback_value).strip().lower() not in ("true", "false"):
+        raise HTTPException(status_code=400, detail="AI_FALLBACK_ENABLED must be 'True' or 'False'.")
 
     env_path = BASE_DIR / ".env"
     existing_lines = env_path.read_text(encoding="utf-8").splitlines() if env_path.exists() else []
@@ -344,6 +365,9 @@ async def test_connection(data: Dict[str, str]):
     service = data.get("service")
     if service == "llm":
         return await run_in_threadpool(llm_client.test_connection)
+
+    if service == "openai":
+        return await run_in_threadpool(llm_client.test_openai_connection)
 
     if service == "pinecone":
         curr = get_settings()

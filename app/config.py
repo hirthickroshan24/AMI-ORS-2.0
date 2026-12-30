@@ -17,16 +17,23 @@ load_dotenv(BASE_DIR / ".env", override=True)
 
 
 class Settings(BaseSettings):
-    # LLM & Embeddings Provider (Google Gemini primary)
-    LLM_PROVIDER: str = Field(default="gemini", description="gemini | mock")
+    # LLM & Embeddings Provider (Google Gemini primary; embeddings always use Gemini)
+    LLM_PROVIDER: str = Field(default="gemini", description="gemini | openai | mock")
     GEMINI_API_KEY: Optional[str] = Field(default=None)
-    GEMINI_MODEL: str = Field(default="gemini-2.5-flash")
+    GEMINI_MODEL: str = Field(default="gemini-3.8-flash")
     EMBEDDING_MODEL: str = Field(default="gemini-embedding-001")
     OFFLINE_MOCK_MODE: bool = Field(default=False)
     MAX_AGENT_STEPS: int = Field(default=6, ge=1, le=12)
     GEMINI_TIMEOUT_SECONDS: int = Field(default=20, ge=1, le=120)
     GEMINI_SINGLE_TURN_SECONDS: int = Field(default=35, ge=1, le=120)
     AGENT_MAX_SECONDS: int = Field(default=45, ge=1, le=180)
+
+    # OpenAI (optional alternative provider for the agent's tool-calling loop only;
+    # RAG/embeddings/classifier stay on Gemini regardless of LLM_PROVIDER)
+    OPENAI_API_KEY: Optional[str] = Field(default=None)
+    OPENAI_MODEL: str = Field(default="gpt-6.1-terra")
+    OPENAI_TIMEOUT_SECONDS: int = Field(default=20, ge=1, le=120)
+    AI_FALLBACK_ENABLED: bool = Field(default=False)
 
     # Pinecone Vector Database (Optional)
     PINECONE_API_KEY: Optional[str] = Field(default=None)

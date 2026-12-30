@@ -35,10 +35,21 @@ Open `.env` in your editor and configure:
   ```env
   LLM_PROVIDER=gemini
   GEMINI_API_KEY=your_fresh_gemini_api_key_here
-  GEMINI_MODEL=gemini-2.5-flash
+  GEMINI_MODEL=gemini-3.8-flash
   OFFLINE_MOCK_MODE=False
   EMAIL_MODE=mock
   ```
+- **For Live OpenAI AI Agent (alternative to Gemini; optional):**
+  ```env
+  LLM_PROVIDER=openai
+  OPENAI_API_KEY=your_fresh_openai_api_key_here
+  OPENAI_MODEL=gpt-6.1-terra
+  OFFLINE_MOCK_MODE=False
+  EMAIL_MODE=mock
+  ```
+  Both providers can also be configured and switched from the dashboard's Settings tab without
+  editing `.env` directly. Knowledge-base search and embeddings always use Gemini, so a
+  `GEMINI_API_KEY` is still required for retrieval even when `LLM_PROVIDER=openai`.
 - **For Offline Demo / Evaluation without Internet or API Key:**
   ```env
   OFFLINE_MOCK_MODE=True
@@ -57,3 +68,11 @@ Open **http://127.0.0.1:8000** in your browser.
 ```powershell
 .\.venv\Scripts\python.exe -m pytest -v
 ```
+
+## Optional: Automatic provider fallback (Phase 3)
+
+- Setting: `AI_FALLBACK_ENABLED` (default `False`). Turn it on in Settings under the provider card, or set it in `.env`.
+- Fallback goes Gemini to OpenAI, or OpenAI to Gemini, only when the primary fails with a timeout, rate limit, outage or connection error.
+- Fallback never runs for auth or invalid-request errors, and never after a ticket has been saved.
+- The chat response shows `provider_used`, `primary_provider`, `fallback_used` and `fallback_reason`.
+- The secondary provider must have its own credentials (`GEMINI_API_KEY` or `OPENAI_API_KEY`); otherwise no fallback happens.

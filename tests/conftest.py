@@ -10,6 +10,9 @@ def isolated_test_environment(tmp_path, monkeypatch):
     monkeypatch.setattr(config, "load_dotenv", lambda *args, **kwargs: None)
     monkeypatch.setenv("LLM_PROVIDER", "gemini")
     monkeypatch.setenv("GEMINI_API_KEY", "")
+    monkeypatch.setenv("OPENAI_API_KEY", "")
+    monkeypatch.setenv("OPENAI_MODEL", "gpt-6.1-terra")
+    monkeypatch.setenv("AI_FALLBACK_ENABLED", "False")
     monkeypatch.setenv("GOOGLE_DRIVE_FOLDER_ID", "")
     monkeypatch.setenv("MAX_AGENT_STEPS", "6")
     test_db = tmp_path / "test_ami_ors.db"

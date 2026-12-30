@@ -130,6 +130,11 @@ class ChatResponse(BaseModel):
     pipeline_trace: List[PipelineNodeTrace]
     agent_steps: List[AgentToolCallTrace] = Field(default_factory=list)
     retrieved_sources: List[Dict[str, Any]] = Field(default_factory=list)
+    # Provider metadata (added in Phase 3). Defaults keep older stored responses valid.
+    provider_used: Optional[str] = None  # gemini | openai, when a live provider produced the run
+    primary_provider: Optional[str] = None  # the provider selected in Settings
+    fallback_used: bool = False
+    fallback_reason: Optional[str] = None  # timeout | rate_limit | unavailable | connection
 
 
 class DocumentChunk(BaseModel):
